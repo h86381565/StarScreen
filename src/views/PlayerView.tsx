@@ -14,6 +14,7 @@ import {
   Play,
   RotateCcw,
   Scaling,
+  Search,
   ShieldCheck,
   SkipForward,
   Sun,
@@ -31,6 +32,8 @@ import { clamp, formatTime } from '../utils/format';
 interface PlayerViewProps {
   session: PlaybackSession;
   onClose: () => void;
+  /** 片源失效时，按片名跳转到全局聚合搜索查找其他数据源的可用版本 */
+  onSearchOther?: (query: string) => void;
 }
 
 interface QualityOption {
@@ -179,7 +182,7 @@ function buildQualityOptions(rawLevels: Array<{ height?: number; bitrate?: numbe
   return options;
 }
 
-export function PlayerView({ session, onClose }: PlayerViewProps) {
+export function PlayerView({ session, onClose, onSearchOther }: PlayerViewProps) {
   const { settings, updateSettings, recordHistory, flushHistory, toast, proxyUrl, info, sources } = useApp();
   const item = session.item;
   const initialLineIndex = item.lines[session.lineIndex] ? session.lineIndex : getDefaultLineIndex(item.lines);
@@ -528,8 +531,8 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
         enableWorker: true,
         lowLatencyMode: false,
         // 慢速 / 波动网络下的缓冲与 ABR 调优：提前多缓冲几个分片，降档更果断、升档更保守
-        maxBufferLength: 60,
-        maxMaxBufferLength: 180,
+        maxBufferLength: 90,
+        maxMaxBufferLength: 240,
         maxBufferSize: 200 * 1024 * 1024,
         maxBufferHole: 0.5,
         backBufferLength: 30,
@@ -537,7 +540,7 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
         maxStarvationDelay: 6,
         maxLoadingDelay: 6,
         abrBandWidthUpFactor: 0.5,
-        fragLoadingTimeOut: 30_000,
+        fragLoadingTimeOut: 45_000,
         fragLoadingMaxRetry: 8,
         fragLoadingRetryDelay: 500,
         manifestLoadingTimeOut: 15_000,
@@ -550,18 +553,31 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal) return;
+        const details = String(data.details || '');
+        const manifestFailed = /manifest|level/i.test(details);
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
           mediaRetries += 1;
           hls.recoverMediaError();
           return;
         }
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 2) {
-          networkRetries += 1;
-          hls.startLoad();
-          return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          if (manifestFailed) {
+            // 播放列表本身拉不到（常见于源站已删除片源返回 404）：重新拉一次，仍失败则明确报错，
+            // 避免 startLoad 在 manifest 未就绪时无效重试、界面一直停在「正在缓冲…」
+            if (networkRetries < 1) {
+              networkRetries += 1;
+              hls.loadSource(proxiedUrl);
+              return;
+            }
+          } else if (networkRetries < 2) {
+            networkRetries += 1;
+            hls.startLoad();
+            return;
+          }
         }
         let message = '视频流加载失败，请重试或切换线路';
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) message = '网络异常，视频流加载失败，请重试或切换线路';
+        if (manifestFailed) message = '片源地址已失效或无法访问（源站可能已删除该片），可点击下方「搜索其他资源」查找其他数据源的同名影片';
+        else if (data.type === Hls.ErrorTypes.NETWORK_ERROR) message = '网络异常，视频流加载失败，请重试或切换线路';
         else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) message = '视频解码失败，请切换清晰度或线路后重试';
         setError(message);
         setWaiting(false);
@@ -1260,6 +1276,12 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
             {altLineIndex >= 0 ? (
               <button type="button" className="btn btn-glass" onClick={switchToAltLine}>
                 切换线路
+              </button>
+            ) : null}
+            {onSearchOther ? (
+              <button type="button" className="btn btn-glass" onClick={() => onSearchOther(session.item.name)}>
+                <Search size={16} />
+                搜索其他资源
               </button>
             ) : null}
             <button type="button" className="btn btn-glass" onClick={() => setDrawerOpen(true)}>

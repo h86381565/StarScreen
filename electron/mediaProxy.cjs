@@ -181,20 +181,27 @@ function createMediaProxy(options = {}) {
   }
 
   /* ---------------- 分片并行预取缓存 ----------------
-   * 免费采集源 CDN 普遍对单连接限速（实测约 0.2~0.3 MB/s），与片源码率接近时
-   * 串行拉分片必然周期性卡顿；而同一 CDN 4~6 路并发聚合可到 0.65~0.8 MB/s。
-   * 这里在拿到媒体播放列表后，直接并行预取接下来若干个 .ts/.m4s 分片并缓存，
-   * 播放器请求分片时若已就绪即刻返回，从而把“边下边播”变成“预取后播”。
+   * 免费采集源 CDN 普遍对单连接限速（实测约 0.2~0.3 MB/s，部分传媒类小站仅 10~40 KB/s），
+   * 与片源码率接近时串行拉分片必然周期性卡顿；提高并发可线性放大聚合带宽
+   * （实测 8 路并发约 90~105 KB/s，已能覆盖 1000kb 档位约 60 KB/s 的码率）。
+   * 拿到媒体播放列表后直接并行预取接下来若干个 .ts/.m4s 分片并缓存，同时向
+   * 正在等待的播放器流式回传已到达的数据（tee），把“等整片下完”变成“边下边播 + 预取领先”。
    */
-  const PREFETCH_CONCURRENCY = 4;
-  const PREFETCH_AHEAD_VOD = 8;
+  /** 预取并发：慢速小站总带宽有限（实测约 100 KB/s），4 路即可跑满且每路更快完成；
+   *  快 CDN（每连接 > 140 KB/s）按实测自适应上调到 10 路，进一步提高聚合带宽 */
+  const PREFETCH_CONCURRENCY_MIN = 4;
+  const PREFETCH_CONCURRENCY_MAX = 10;
+  const PREFETCH_CONCURRENCY_FAST_KBPS = 140;
+  const PREFETCH_AHEAD_VOD = 14;
   const PREFETCH_AHEAD_LIVE = 3;
-  const SEGMENT_CACHE_MAX_BYTES = 96 * 1024 * 1024;
-  const SEGMENT_CACHE_MAX_ENTRIES = 96;
+  const SEGMENT_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+  const SEGMENT_CACHE_MAX_ENTRIES = 160;
   const SEGMENT_CACHE_TTL = 5 * 60 * 1000;
   const SEGMENT_MAX_BYTES = 64 * 1024 * 1024;
   const PLAYLIST_IDLE_MS = 10 * 60 * 1000;
   const SEGMENT_RETRY_COOLDOWN = 15000;
+  const KEY_CACHE_TTL = 10 * 60 * 1000;
+  const KEY_CACHE_MAX = 32;
 
   /** url -> { state:'loading'|'ready'|'error', at, seq, body, contentType, status, waiters, req, resp, plKey, promise } */
   const segmentCache = new Map();
@@ -207,8 +214,49 @@ function createMediaProxy(options = {}) {
   let activePlaylistKey = '';
   const prefetchQueue = [];
   let prefetchRunning = 0;
+  let prefetchConcurrency = PREFETCH_CONCURRENCY_MIN;
+  /** 最近几个预取分片的每连接速度（KB/s），用于自适应调整预取并发 */
+  const recentSegSpeeds = [];
   /** 预取失败的分片冷却表：url -> 可再次预取的时间戳，避免坏分片被无限重试 */
   const segmentFailures = new Map();
+  /** AES-128 密钥缓存：url -> { at, status, body, contentType } */
+  const keyCache = new Map();
+  const keyInflight = new Map();
+
+  /** 预取 AES-128 密钥（key.key 只有 16 字节，但上游 TTFB 可达数秒，实时请求会拖慢起播/解密） */
+  function prefetchKey(url, referer) {
+    if (!url || !/^https?:/i.test(url)) return;
+    const hit = keyCache.get(url);
+    if (hit && Date.now() - hit.at < KEY_CACHE_TTL) return;
+    if (keyInflight.has(url)) return;
+    const task = openUpstream(url, { headers: mediaHeaders(referer) })
+      .then(async (result) => {
+        const upstream = result.response;
+        const status = upstream.statusCode || 502;
+        if (status < 200 || status >= 300 || upstream.headers['content-encoding']) {
+          upstream.resume();
+          return;
+        }
+        const body = await bufferStream(upstream, 64 * 1024);
+        if (!body || body.length === 0 || body.length > 64 * 1024) return;
+        keyCache.set(url, {
+          at: Date.now(),
+          status,
+          body,
+          contentType: String(upstream.headers['content-type'] || 'application/octet-stream'),
+        });
+        while (keyCache.size > KEY_CACHE_MAX) {
+          const oldest = keyCache.keys().next().value;
+          if (oldest === undefined) break;
+          keyCache.delete(oldest);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        keyInflight.delete(url);
+      });
+    keyInflight.set(url, task);
+  }
 
   function guessSegmentType(url) {
     const path = String(url).split('?')[0].split('#')[0];
@@ -260,12 +308,17 @@ function createMediaProxy(options = {}) {
       at: Date.now(),
       seq: ++segmentSeq,
       body: null,
+      chunks: [],
+      received: 0,
+      clients: new Set(),
       contentType: '',
       status: 200,
       req: null,
       resp: null,
       aborted: false,
       clientWait: 0,
+      startedAt: Date.now(),
+      prefetched: false,
       promise: null,
     };
     rec.promise = new Promise((resolve, reject) => {
@@ -284,21 +337,55 @@ function createMediaProxy(options = {}) {
             upstream.resume();
             throw new Error(`upstream status ${status}`);
           }
-          const body = await bufferStream(upstream, SEGMENT_MAX_BYTES);
-          if (rec.aborted) throw new Error('prefetch aborted');
-          rec.body = body;
           // 部分 CDN 对 .ts 返回 application/octet-stream，保持上游类型；无类型时按扩展名猜
           rec.contentType = ct && !/octet-stream/i.test(ct) ? ct : guessSegmentType(url);
           rec.status = status;
+
+          const body = await new Promise((resolveBody, rejectBody) => {
+            upstream.on('data', (chunk) => {
+              if (rec.aborted) return;
+              rec.received += chunk.length;
+              if (rec.received > SEGMENT_MAX_BYTES) {
+                upstream.destroy();
+                rejectBody(new Error('segment too large'));
+                return;
+              }
+              rec.chunks.push(chunk);
+              // 正在等待该分片的播放器：边下边回传（tee），无需等整片下载完成
+              for (const client of rec.clients) {
+                try {
+                  if (!client.writableEnded && !client.destroyed) client.write(chunk);
+                } catch {
+                  // 客户端已断开，忽略；上游继续下载用于缓存
+                }
+              }
+            });
+            upstream.on('error', rejectBody);
+            upstream.on('end', () => resolveBody(Buffer.concat(rec.chunks, rec.received)));
+          });
+          if (rec.aborted) throw new Error('prefetch aborted');
+          rec.body = body;
+          rec.chunks = null;
           rec.state = 'ready';
           rec.at = Date.now();
           rec.seq = ++segmentSeq;
           segmentCacheBytes += body.length;
           evictSegments();
+          // 记录预取分片的每连接速度，自适应调整预取并发
+          if (rec.prefetched && body.length > 4096) {
+            const speedKBs = body.length / Math.max(1, Date.now() - rec.startedAt);
+            recentSegSpeeds.push(speedKBs);
+            if (recentSegSpeeds.length > 6) recentSegSpeeds.shift();
+            if (recentSegSpeeds.length >= 3) {
+              const avg = recentSegSpeeds.reduce((sum, v) => sum + v, 0) / recentSegSpeeds.length;
+              prefetchConcurrency = avg >= PREFETCH_CONCURRENCY_FAST_KBPS ? PREFETCH_CONCURRENCY_MAX : PREFETCH_CONCURRENCY_MIN;
+            }
+          }
           resolve(rec);
         })
         .catch((err) => {
           rec.state = 'error';
+          rec.chunks = null;
           removeSegment(url, rec);
           reject(err);
         });
@@ -323,7 +410,7 @@ function createMediaProxy(options = {}) {
   }
 
   function pumpPrefetch() {
-    while (prefetchRunning < PREFETCH_CONCURRENCY && prefetchQueue.length > 0) {
+    while (prefetchRunning < prefetchConcurrency && prefetchQueue.length > 0) {
       let best = 0;
       for (let i = 1; i < prefetchQueue.length; i += 1) {
         if (prefetchQueue[i].prio < prefetchQueue[best].prio) best = i;
@@ -339,6 +426,7 @@ function createMediaProxy(options = {}) {
       if (failedUntil && failedUntil > Date.now()) continue;
       prefetchRunning += 1;
       const rec = ensureSegment(task.url, pl.referer, pl.key);
+      rec.prefetched = true;
       rec.promise
         .then(() => {
           prefetchRunning -= 1;
@@ -438,7 +526,8 @@ function createMediaProxy(options = {}) {
     if (/#EXT-X-BYTERANGE/i.test(text)) return null;
     const { segments, live } = parsePlaylistSegments(text, finalUrl);
     if (segments.length === 0) return null;
-    if (new Set(segments).size !== segments.length) return null;
+    // 注意：部分采集站生成的列表末尾会重复拼接片尾（同一 URL 出现多次），
+    // 不能因此放弃整个列表的预取；同一 URL 仅绑定首次出现的序号。
     const prev = playlists.get(key);
     let inheritedCursor = -1;
     if (prev) {
@@ -465,7 +554,19 @@ function createMediaProxy(options = {}) {
       queued: new Set(),
     };
     playlists.set(key, pl);
-    segments.forEach((url, index) => segmentOwner.set(url, { pl, index }));
+    segments.forEach((url, index) => {
+      if (!segmentOwner.has(url)) segmentOwner.set(url, { pl, index });
+    });
+    // 预取列表内出现的 AES-128 密钥（片头广告段可能是 NONE，正片段为 AES-128）
+    try {
+      const keyRe = /#EXT-X-KEY:[^\r\n]*?URI="([^"]+)"/g;
+      let km;
+      while ((km = keyRe.exec(text)) !== null) {
+        prefetchKey(resolveUrl(km[1], finalUrl), referer);
+      }
+    } catch {
+      // ignore malformed KEY lines
+    }
     return pl;
   }
 
@@ -473,7 +574,9 @@ function createMediaProxy(options = {}) {
     const owner = segmentOwner.get(target);
     if (!owner) return false;
     const pl = owner.pl;
-    if (pl.cursor !== owner.index) {
+    // 列表末尾重复拼接的分片 URL 绑定在首次出现的序号上；播放到片尾重复段时
+    // 不要因此把 cursor 拉回开头，否则会重新预取已播放过的分片
+    if (pl.cursor !== owner.index && owner.index >= pl.cursor - 6) {
       pl.cursor = owner.index;
       for (let i = prefetchQueue.length - 1; i >= 0; i -= 1) {
         const task = prefetchQueue[i];
@@ -486,18 +589,43 @@ function createMediaProxy(options = {}) {
     activatePlaylist(pl);
     const rec = ensureSegment(target, referer, pl.key);
     rec.clientWait += 1;
+    let client = null;
     try {
-      await rec.promise;
-      trimBehind(pl, owner.index - 6);
-      if (res.writableEnded) return true;
+      if (rec.state === 'ready' && rec.body) {
+        trimBehind(pl, owner.index - 6);
+        if (!res.writableEnded && !res.destroyed) {
+          res.writeHead(rec.status || 200, corsHeaders({
+            'Content-Type': rec.contentType || guessSegmentType(target),
+            'Content-Length': String(rec.body.length),
+            'Cache-Control': 'no-store',
+            'X-Starscreen-Cache': 'segment',
+          }));
+          res.end(rec.body);
+        }
+        return true;
+      }
+      // 分片还在下载：立即回传响应头与已到达的数据，后续块边下边转发（tee），
+      // 播放器无需等整片（慢速 CDN 单连接 10~20 KB/s 时整片要 8~17 秒）下载完才开始解码
       res.writeHead(rec.status || 200, corsHeaders({
         'Content-Type': rec.contentType || guessSegmentType(target),
-        'Content-Length': String(rec.body.length),
         'Cache-Control': 'no-store',
-        'X-Starscreen-Cache': 'segment',
+        'X-Starscreen-Cache': 'stream',
       }));
-      res.end(rec.body);
+      for (const chunk of rec.chunks || []) {
+        if (res.writableEnded || res.destroyed) break;
+        res.write(chunk);
+      }
+      client = res;
+      rec.clients.add(client);
+      const onClose = () => rec.clients.delete(client);
+      res.once('close', onClose);
+      await rec.promise;
+      rec.clients.delete(client);
+      res.removeListener('close', onClose);
+      trimBehind(pl, owner.index - 6);
+      if (!res.writableEnded && !res.destroyed) res.end();
     } catch (err) {
+      if (client) rec.clients.delete(client);
       if (!res.headersSent) {
         res.writeHead(502, corsHeaders({ 'Content-Type': 'text/plain; charset=utf-8' }));
         res.end(`Upstream segment error: ${err && err.message ? err.message : 'unknown'}`);
@@ -620,6 +748,21 @@ function createMediaProxy(options = {}) {
       } catch (err) {
         res.writeHead(502, corsHeaders({ 'Content-Type': 'text/plain; charset=utf-8' }));
         res.end(`Upstream error: ${err && err.message ? err.message : 'unknown'}`);
+        return;
+      }
+    }
+
+    // 1.4) AES-128 密钥：命中预取缓存直接返回，避免实时请求上游拖慢解密与起播
+    if (method === 'GET') {
+      const keyHit = keyCache.get(target.toString());
+      if (keyHit && Date.now() - keyHit.at < KEY_CACHE_TTL) {
+        res.writeHead(keyHit.status || 200, corsHeaders({
+          'Content-Type': keyHit.contentType,
+          'Content-Length': String(keyHit.body.length),
+          'Cache-Control': 'no-store',
+          'X-Starscreen-Cache': 'key',
+        }));
+        res.end(keyHit.body);
         return;
       }
     }

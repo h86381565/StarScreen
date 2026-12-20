@@ -39,6 +39,8 @@ export function DetailView({ sourceId, vodId, preview, onBack, onPlay, onOpenDet
   const [showAllPeople, setShowAllPeople] = useState(false);
   const [related, setRelated] = useState<VideoItem[]>([]);
   const [reloadTick, setReloadTick] = useState(0);
+  /** 首集预热探测到片源失效（如 404）时，在详情页直接提示并引导搜索其他资源 */
+  const [warmFailed, setWarmFailed] = useState(false);
 
   const hist = useMemo(
     () => history.find((h) => h.sourceId === sourceId && h.vodId === vodId),
@@ -109,12 +111,19 @@ export function DetailView({ sourceId, vodId, preview, onBack, onPlay, onOpenDet
   }, [detail, safeLineIndex, settings.proxyEnabled]);
 
   useEffect(() => {
+    setWarmFailed(false);
     if (!warmTarget) return;
     const url = proxyUrl(warmTarget, '');
     if (url === warmTarget) return;
     const ctrl = new AbortController();
     fetch(url, { signal: ctrl.signal })
-      .then((res) => res.arrayBuffer())
+      .then((res) => {
+        if (!res.ok) {
+          setWarmFailed(true);
+          return null;
+        }
+        return res.arrayBuffer();
+      })
       .catch(() => undefined);
     return () => ctrl.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -129,7 +138,9 @@ export function DetailView({ sourceId, vodId, preview, onBack, onPlay, onOpenDet
       detail.lines[hist.lineIndex]?.episodes[hist.episodeIndex]
   );
 
-  let playLabel = '立即播放';
+  // 详情接口尚未返回时（preview 来自列表，不含播放地址），禁用播放按钮，避免误点后提示“暂无播放地址”
+  const linesLoading = Boolean(detail && loading && detail.lines.length === 0 && !error);
+  let playLabel = linesLoading ? '正在加载播放地址…' : '立即播放';
   if (resumeAvailable && hist) playLabel = `继续观看 · ${hist.episodeName} ${formatTime(hist.progress)}`;
   else if (hist && hist.completed) playLabel = '重新播放';
 
@@ -340,7 +351,7 @@ export function DetailView({ sourceId, vodId, preview, onBack, onPlay, onOpenDet
             ) : null}
 
             <div className="detail-actions">
-              <button type="button" className="btn btn-primary btn-lg" onClick={handleMainPlay}>
+              <button type="button" className="btn btn-primary btn-lg" onClick={handleMainPlay} disabled={linesLoading}>
                 <Play size={18} fill="currentColor" strokeWidth={0} />
                 {playLabel}
               </button>
@@ -357,6 +368,16 @@ export function DetailView({ sourceId, vodId, preview, onBack, onPlay, onOpenDet
                 {detail.hits > 0 ? ` · ${detail.hits} 次点播` : ''}
               </span>
             </div>
+
+            {warmFailed && !error ? (
+              <div className="detail-error-banner detail-source-dead">
+                <AlertTriangle size={15} />
+                <span>当前线路的片源地址无法访问（源站可能已删除该片），建议搜索同名影片切换其他数据源</span>
+                <button type="button" onClick={() => onSearch(detail.name)}>
+                  搜索其他资源
+                </button>
+              </div>
+            ) : null}
 
             {error ? (
               <div className="detail-error-banner">

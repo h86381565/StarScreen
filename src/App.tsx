@@ -255,6 +255,10 @@ function AppShell() {
           key={`${playback.item.sourceId}-${playback.item.id}`}
           session={playback}
           onClose={() => setPlayback(null)}
+          onSearchOther={(query) => {
+            setPlayback(null);
+            handleSearch(query);
+          }}
         />
       ) : null}
     </div>
