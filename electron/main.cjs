@@ -108,6 +108,11 @@ function registerIpc() {
     return fetchText(url, { timeout });
   });
 
+  ipcMain.handle('img:prefetch', (_event, urls) => {
+    if (mediaProxy && typeof mediaProxy.prefetchImages === 'function') mediaProxy.prefetchImages(urls);
+    return true;
+  });
+
   ipcMain.handle('store:get', (_event, key) => {
     if (typeof key !== 'string') return undefined;
     return store ? store.get(key) : undefined;
@@ -168,7 +173,9 @@ if (!gotLock) {
     if (process.platform === 'win32') app.setAppUserModelId('com.starscreen.player');
     Menu.setApplicationMenu(null);
     try {
-      mediaProxy = await createMediaProxy();
+      mediaProxy = await createMediaProxy({
+        imageCacheDir: path.join(app.getPath('userData'), 'image-cache'),
+      });
     } catch (err) {
       console.error('[StarScreen] media proxy failed to start:', err);
     }

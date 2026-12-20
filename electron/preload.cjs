@@ -5,6 +5,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('starscreen', {
   appInfo: () => ipcRenderer.invoke('app:info'),
   apiRequest: (options) => ipcRenderer.invoke('api:request', options),
+  prefetchImages: (urls) => ipcRenderer.invoke('img:prefetch', urls),
   store: {
     get: (key) => ipcRenderer.invoke('store:get', key),
     set: (key, value) => ipcRenderer.invoke('store:set', key, value),

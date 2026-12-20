@@ -357,7 +357,7 @@ export function SettingsView() {
                     {info.proxyBase ? '已就绪' : '不可用'}
                   </span>
                 </strong>
-                <p>通过本机代理转发 m3u8 与视频分片，绕过跨域、防盗链限制，建议保持开启</p>
+                <p>通过本机代理转发 m3u8 与视频分片（并行预取加速），并为封面图提供多路并发预取与磁盘缓存，绕过跨域、防盗链限制，建议保持开启</p>
               </div>
               <Toggle
                 checked={settings.proxyEnabled && Boolean(info.proxyBase)}

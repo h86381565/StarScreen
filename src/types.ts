@@ -23,6 +23,7 @@ export interface ApiResponse {
 export interface StarscreenBridge {
   appInfo: () => Promise<AppInfo>;
   apiRequest: (options: ApiRequestOptions) => Promise<ApiResponse>;
+  prefetchImages: (urls: string[]) => Promise<boolean>;
   store: {
     get: (key: string) => Promise<unknown>;
     set: (key: string, value: unknown) => Promise<boolean>;

@@ -41,6 +41,83 @@ const THEME_CONFIG: Array<{ section: SectionKey; title: string; subtitle: string
   { section: 'anime', title: '动漫精选', subtitle: '国漫日番一网打尽', prefer: ['国产动漫', '日韩动漫'] },
 ];
 
+/* ---------------- 首页本地快照：下次打开先展示上次内容，再静默刷新 ---------------- */
+const HOME_CACHE_PREFIX = 'starscreen:home-cache:v1:';
+const HOME_CACHE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const HOME_CACHE_MAX_SOURCES = 4;
+
+interface HomeCache {
+  at: number;
+  data: HomeData;
+  themeRows: ThemeRow[];
+}
+
+/** 列表卡片不需要播放地址 / 剧集列表，缓存前裁掉以控制体积 */
+function slimItem(item: VideoItem): VideoItem {
+  return {
+    ...item,
+    content: (item.content || '').slice(0, 280),
+    blurb: (item.blurb || '').slice(0, 160),
+    actor: (item.actor || '').slice(0, 120),
+    director: (item.director || '').slice(0, 80),
+    playFrom: '',
+    playUrl: '',
+    lines: [],
+  };
+}
+
+function slimData(data: HomeData): HomeData {
+  return {
+    hero: data.hero.map((item) => ({
+      ...item,
+      content: (item.content || '').slice(0, 300),
+      blurb: (item.blurb || '').slice(0, 160),
+    })),
+    hot: data.hot.map(slimItem),
+    latest: data.latest.map(slimItem),
+    ranking: data.ranking.map(slimItem),
+  };
+}
+
+function loadHomeCache(sourceId: string): HomeCache | null {
+  try {
+    const raw = window.localStorage.getItem(HOME_CACHE_PREFIX + sourceId);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as HomeCache;
+    if (!parsed || typeof parsed !== 'object' || !parsed.at) return null;
+    if (Date.now() - parsed.at > HOME_CACHE_MAX_AGE_MS) return null;
+    const d = parsed.data;
+    if (!d || !Array.isArray(d.hero) || !Array.isArray(d.hot) || !Array.isArray(d.latest) || !Array.isArray(d.ranking)) {
+      return null;
+    }
+    return { at: parsed.at, data: d, themeRows: Array.isArray(parsed.themeRows) ? parsed.themeRows : [] };
+  } catch {
+    return null;
+  }
+}
+
+function saveHomeCache(sourceId: string, cache: HomeCache): void {
+  try {
+    window.localStorage.setItem(HOME_CACHE_PREFIX + sourceId, JSON.stringify(cache));
+    const keys: Array<{ key: string; at: number }> = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i);
+      if (!key || !key.startsWith(HOME_CACHE_PREFIX)) continue;
+      let at = 0;
+      try {
+        at = Number(JSON.parse(window.localStorage.getItem(key) || '{}').at) || 0;
+      } catch {
+        at = 0;
+      }
+      keys.push({ key, at });
+    }
+    keys.sort((a, b) => b.at - a.at);
+    for (const extra of keys.slice(HOME_CACHE_MAX_SOURCES)) window.localStorage.removeItem(extra.key);
+  } catch {
+    // 本地存储不可用时忽略，仅影响下次启动秒开
+  }
+}
+
 function greeting(): string {
   const hour = new Date().getHours();
   if (hour < 6) return '夜深了，看部好片放松一下';
@@ -50,7 +127,7 @@ function greeting(): string {
 }
 
 export function HomeView({ onOpenDetail, onOpenCategory, onPlayItem }: HomeViewProps) {
-  const { activeSource, sources, setActiveSource, history } = useApp();
+  const { activeSource, sources, setActiveSource, history, prefetchImages } = useApp();
   const [data, setData] = useState<HomeData | null>(null);
   const [themeRows, setThemeRows] = useState<ThemeRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -76,15 +153,25 @@ export function HomeView({ onOpenDetail, onOpenCategory, onPlayItem }: HomeViewP
 
   useEffect(() => {
     const rid = ++runIdRef.current;
-    setLoading(true);
+    const cached = loadHomeCache(sourceId);
     setError('');
-    setData(null);
-    setThemeRows([]);
-    setThemeLoading(true);
+    if (cached) {
+      // 先用上次快照秒开（封面命中本地磁盘缓存），随后静默刷新
+      setData(cached.data);
+      setThemeRows(cached.themeRows);
+      setLoading(false);
+      setThemeLoading(cached.themeRows.length === 0);
+    } else {
+      setData(null);
+      setThemeRows([]);
+      setLoading(true);
+      setThemeLoading(true);
+    }
 
     (async () => {
       try {
-        const [page1, page2] = await Promise.all([fetchPage(source, { page: 1 }), fetchPage(source, { page: 2 })]);
+        // 先只取第一页，热播 / 榜单 / 轮播立刻可见，不等第二页和详情
+        const page1 = await fetchPage(source, { page: 1 });
         if (rid !== runIdRef.current) return;
         if (page1.items.length === 0) {
           setData({ hero: [], hot: [], latest: [], ranking: [] });
@@ -93,27 +180,34 @@ export function HomeView({ onOpenDetail, onOpenCategory, onPlayItem }: HomeViewP
         }
         const heroBase = page1.items.slice(0, 5);
         const hot = page1.items.slice(5, 21);
-        const latest = page2.items.slice(0, 12);
         const ranking = [...page1.items].sort((a, b) => b.hits - a.hits).slice(0, 8);
         setData({
           hero: heroBase,
           hot: hot.length > 0 ? hot : page1.items.slice(0, 12),
-          latest,
+          latest: [],
           ranking,
         });
         setLoading(false);
 
-        const settled = await Promise.allSettled(heroBase.map((item) => fetchDetail(source, item.id)));
+        // 第二页（最新上线）与 5 条轮播详情并行补齐
+        const [page2, settled] = await Promise.all([
+          fetchPage(source, { page: 2 }).catch(() => null),
+          Promise.allSettled(heroBase.map((item) => fetchDetail(source, item.id))),
+        ]);
         if (rid !== runIdRef.current) return;
+        const latest = page2 ? page2.items.slice(0, 12) : [];
         const hero = heroBase.map((item, index) => {
           const result = settled[index];
           return result.status === 'fulfilled' ? result.value : item;
         });
-        setData((prev) => (prev ? { ...prev, hero } : prev));
+        setData((prev) => (prev ? { ...prev, hero, latest } : prev));
       } catch (err) {
         if (rid !== runIdRef.current) return;
-        setError(err instanceof Error ? err.message : '内容加载失败');
-        setLoading(false);
+        // 有本地快照时静默失败，继续显示快照内容
+        if (!cached) {
+          setError(err instanceof Error ? err.message : '内容加载失败');
+          setLoading(false);
+        }
       }
     })();
 
@@ -149,6 +243,32 @@ export function HomeView({ onOpenDetail, onOpenCategory, onPlayItem }: HomeViewP
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceId, sourceApi, reloadTick]);
+
+  /* 数据变化后写入本地快照 */
+  useEffect(() => {
+    if (!data) return;
+    saveHomeCache(sourceId, { at: Date.now(), data: slimData(data), themeRows });
+  }, [data, themeRows, sourceId]);
+
+  /* 按首屏可见顺序通知主进程并行预取封面：首屏先取，其余延后 3.2s 再预取，避免抢占有限的图片服务器并发 */
+  useEffect(() => {
+    if (!data) return;
+    const first: string[] = [];
+    const rest: string[] = [];
+    const push = (list: string[], items: VideoItem[]) => {
+      for (const item of items) if (item.pic) list.push(item.pic);
+    };
+    if (data.hero[0]?.pic) first.push(data.hero[0].pic);
+    push(first, data.hot);
+    push(first, data.ranking);
+    push(first, data.latest.slice(0, 6));
+    push(rest, data.hero.slice(1));
+    push(rest, data.latest.slice(6));
+    for (const row of themeRows) push(rest, row.items);
+    prefetchImages(first);
+    const timer = window.setTimeout(() => prefetchImages(rest), 3200);
+    return () => window.clearTimeout(timer);
+  }, [data, themeRows, prefetchImages]);
 
   const handleHeroPlay = (item: VideoItem) => {
     if (item.lines.length === 0) {

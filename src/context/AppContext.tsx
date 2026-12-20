@@ -64,6 +64,10 @@ interface AppContextValue {
   toasts: ToastItem[];
   toast: (message: string, type?: ToastItem['type']) => void;
   proxyUrl: (url: string, referer?: string) => string;
+  /** 封面图地址：经本地图片代理（磁盘缓存 + 多路并发预取），代理不可用时回退原地址 */
+  imageUrl: (url: string) => string;
+  /** 通知主进程按顺序并行预取封面图 */
+  prefetchImages: (urls: string[]) => void;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -422,6 +426,25 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [settings.proxyEnabled, info.proxyBase]
   );
 
+  const imageUrl = useCallback(
+    (url: string) => {
+      const base = info.proxyBase;
+      if (!settings.proxyEnabled || !base || !/^https?:\/\//i.test(url)) return url;
+      return `${base}/img?url=${encodeURIComponent(url)}`;
+    },
+    [settings.proxyEnabled, info.proxyBase]
+  );
+
+  const prefetchImages = useCallback(
+    (urls: string[]) => {
+      if (!settings.proxyEnabled || !info.proxyBase) return;
+      const clean = Array.from(new Set(urls.filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u))));
+      if (clean.length === 0) return;
+      void bridge.prefetchImages(clean).catch(() => undefined);
+    },
+    [settings.proxyEnabled, info.proxyBase]
+  );
+
   const value: AppContextValue = {
     ready,
     info,
@@ -448,6 +471,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     toasts,
     toast,
     proxyUrl,
+    imageUrl,
+    prefetchImages,
   };
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;

@@ -16,7 +16,7 @@ interface SearchViewProps {
 const HOT_KEYWORDS = ['庆余年', '三体', '流浪地球', '刘亦菲', '沈腾', '张艺谋'];
 
 export function SearchView({ query, onOpenDetail, onSearch }: SearchViewProps) {
-  const { sources, activeSource, settings, addSearchHistory, clearSearchHistory } = useApp();
+  const { sources, activeSource, settings, addSearchHistory, clearSearchHistory, prefetchImages } = useApp();
   const searchHistory = settings.searchHistory;
   const [bySource, setBySource] = useState<Record<string, VideoItem[]>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -79,6 +79,13 @@ export function SearchView({ query, onOpenDetail, onSearch }: SearchViewProps) {
   }, [bySource, enabledSources, activeSource.id]);
 
   const visibleItems = filter === 'all' ? merged : bySource[filter] || [];
+
+  /* 结果出来后按展示顺序预取前 30 张封面 */
+  useEffect(() => {
+    if (loading || visibleItems.length === 0) return;
+    prefetchImages(visibleItems.slice(0, 30).map((item) => item.pic));
+  }, [visibleItems, loading, prefetchImages]);
+
   const errorKeys = Object.keys(errors);
   const allFailed = !loading && enabledSources.length > 0 && errorKeys.length === enabledSources.length;
   const personMatchCount = useMemo(

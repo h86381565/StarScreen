@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight, Info, Play, Star } from 'lucide-react';
 import type { VideoItem } from '../types';
+import { useApp } from '../context/AppContext';
 import { truncate } from '../utils/format';
 import { PosterImage } from './PosterImage';
 
@@ -13,15 +14,32 @@ interface HeroCarouselProps {
 const AUTO_MS = 7000;
 
 export function HeroCarousel({ items, onPlay, onOpenDetail }: HeroCarouselProps) {
+  const { imageUrl } = useApp();
   const [index, setIndex] = useState(0);
   const [paused, setPaused] = useState(false);
+  /** 轮播背景只加载当前与下一张，避免首屏同时拉 5 张大图 */
+  const [loadedBackdrops, setLoadedBackdrops] = useState<Set<number>>(() => new Set([0, 1]));
 
   const count = items.length;
   const current = items[Math.min(index, Math.max(0, count - 1))];
 
   useEffect(() => {
     setIndex(0);
+    setLoadedBackdrops(new Set([0, 1]));
   }, [items]);
+
+  useEffect(() => {
+    if (count <= 0) return;
+    const cur = index % count;
+    const next = (index + 1) % count;
+    setLoadedBackdrops((prev) => {
+      if (prev.has(cur) && prev.has(next)) return prev;
+      const merged = new Set(prev);
+      merged.add(cur);
+      merged.add(next);
+      return merged;
+    });
+  }, [index, count]);
 
   useEffect(() => {
     if (count <= 1 || paused) return;
@@ -58,7 +76,7 @@ export function HeroCarousel({ items, onPlay, onOpenDetail }: HeroCarouselProps)
       <div className="hero-backdrops">
         {items.map((item, i) => (
           <div key={`${item.sourceId}-${item.id}`} className={`hero-backdrop ${i === index ? 'is-active' : ''}`}>
-            <PosterImage src={item.pic} alt="" />
+            {loadedBackdrops.has(i) ? <PosterImage src={item.pic} alt="" /> : null}
           </div>
         ))}
         <div className="hero-vignette" />
@@ -117,7 +135,7 @@ export function HeroCarousel({ items, onPlay, onOpenDetail }: HeroCarouselProps)
             ) : null}
             {current.remarks ? <span className="hero-poster-remarks">{current.remarks}</span> : null}
           </div>
-          <span className="hero-poster-glow" style={{ backgroundImage: `url(${current.pic})` }} aria-hidden="true" />
+          <span className="hero-poster-glow" style={{ backgroundImage: `url("${imageUrl(current.pic)}")` }} aria-hidden="true" />
         </div>
       </div>
 

@@ -20,6 +20,7 @@ function createWebFallback(): StarscreenBridge {
         return { ok: false, status: 0, error: err instanceof Error ? err.message : '网络请求失败' };
       }
     },
+    prefetchImages: async () => false,
     store: {
       get: async (key: string) => {
         try {

@@ -3,6 +3,7 @@
 const http = require('node:http');
 const https = require('node:https');
 const { URL } = require('node:url');
+const { createImageCache } = require('./imageCache.cjs');
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -166,8 +167,9 @@ function bufferStream(upstream, maxBytes) {
   });
 }
 
-function createMediaProxy() {
+function createMediaProxy(options = {}) {
   let port = 0;
+  const imageCache = createImageCache({ dir: options.imageCacheDir || '' });
 
   function mediaHeaders(referer) {
     return {
@@ -556,7 +558,11 @@ function createMediaProxy() {
     }
     if (reqUrl.pathname === '/ping') {
       res.writeHead(200, corsHeaders({ 'Content-Type': 'application/json; charset=utf-8' }));
-      res.end(JSON.stringify({ ok: true, port }));
+      res.end(JSON.stringify({ ok: true, port, ...imageCache.getStats() }));
+      return;
+    }
+    if (reqUrl.pathname === '/img') {
+      await imageCache.handle(req, res, reqUrl, corsHeaders);
       return;
     }
     if (reqUrl.pathname !== '/media') {
@@ -737,19 +743,43 @@ function createMediaProxy() {
   server.keepAliveTimeout = 65000;
   server.headersTimeout = 70000;
 
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      port = typeof addr === 'object' && addr ? addr.port : 0;
-      resolve({
-        port,
-        baseUrl: `http://127.0.0.1:${port}`,
-        server,
-        close: () => new Promise((done) => server.close(() => done())),
-      });
-    });
-  });
+  /**
+   * 优先使用固定端口段（47831-47835）：端口跨启动不变时，Chromium 对
+   * /img?url=… 的 HTTP 磁盘缓存可跨启动命中；被占用则顺延，最后回退随机端口。
+   */
+  const PORT_CANDIDATES = [47831, 47832, 47833, 47834, 47835];
+  return (async () => {
+    for (const candidate of [...PORT_CANDIDATES, 0]) {
+      try {
+        await new Promise((resolveListen, rejectListen) => {
+          const onError = (err) => {
+            server.removeListener('listening', onListening);
+            rejectListen(err);
+          };
+          const onListening = () => {
+            server.removeListener('error', onError);
+            resolveListen();
+          };
+          server.once('error', onError);
+          server.once('listening', onListening);
+          server.listen(candidate, '127.0.0.1');
+        });
+        const addr = server.address();
+        port = typeof addr === 'object' && addr ? addr.port : 0;
+        return {
+          port,
+          baseUrl: `http://127.0.0.1:${port}`,
+          server,
+          prefetchImages: (urls) => imageCache.prefetch(urls),
+          imageStats: () => imageCache.getStats(),
+          close: () => new Promise((done) => server.close(() => done())),
+        };
+      } catch {
+        // 端口被占用，继续尝试下一个
+      }
+    }
+    throw new Error('无法启动本地媒体代理：没有可用端口');
+  })();
 }
 
 module.exports = { createMediaProxy, rewritePlaylist, isPlaylist };

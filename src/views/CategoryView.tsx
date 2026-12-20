@@ -19,7 +19,7 @@ const MAX_API_PAGE = 80;
 
 export function CategoryView({ section, onOpenDetail }: CategoryViewProps) {
   const def = SECTIONS[section];
-  const { activeSource, history, toast } = useApp();
+  const { activeSource, history, toast, prefetchImages } = useApp();
   const [categories, setCategories] = useState<ClassItem[]>([]);
   const [selected, setSelected] = useState<string>('all');
   const [items, setItems] = useState<VideoItem[]>([]);
@@ -98,6 +98,12 @@ export function CategoryView({ section, onOpenDetail }: CategoryViewProps) {
 
   const sourceId = activeSource.id;
   const sourceApi = activeSource.api;
+
+  /* 列表更新后按顺序预取前 36 张封面 */
+  useEffect(() => {
+    if (items.length === 0) return;
+    prefetchImages(items.slice(0, 36).map((item) => item.pic));
+  }, [items, prefetchImages]);
 
   useEffect(() => {
     setSelected('all');
