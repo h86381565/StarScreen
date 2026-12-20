@@ -1,7 +1,6 @@
 node_modules/
 dist/
-release/
-release-pkg/
+release*/
 .vite/
 *.log
 *.tsbuildinfo
