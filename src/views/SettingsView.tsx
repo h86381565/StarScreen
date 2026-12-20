@@ -320,6 +320,17 @@ export function SettingsView() {
           <div className="settings-card-body">
             <div className="setting-row">
               <div>
+                <strong>过滤解说 / 速看版本</strong>
+                <p>自动隐藏「电影解说」「影视解说」「速看」等二次剪辑内容，只保留原片</p>
+              </div>
+              <Toggle
+                checked={settings.filterExplainers}
+                onChange={(next) => updateSettings({ filterExplainers: next })}
+              />
+            </div>
+
+            <div className="setting-row">
+              <div>
                 <strong>自动连播下一集</strong>
                 <p>当前剧集播放结束后，自动切换到下一集</p>
               </div>

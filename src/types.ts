@@ -102,6 +102,8 @@ export interface Settings {
   enabledSources: Record<string, boolean>;
   customSources: CustomSource[];
   searchHistory: string[];
+  /** 过滤电影解说 / 影视解说 / 速看等二次剪辑版本，只保留原片 */
+  filterExplainers: boolean;
 }
 
 export interface FavoriteItem {

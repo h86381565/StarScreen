@@ -232,6 +232,30 @@ export interface PageResult {
   pagecount: number;
 }
 
+/**
+ * 电影解说 / 速看 / 影评等二次剪辑内容的识别规则：
+ * 采集站通常把这些内容单独放进「电影解说 / 影视解说」分类，或在片名后加「[电影解说]」「解说版」等后缀。
+ */
+const EXPLAINER_PATTERN = /解说|速看|影评|拉片|讲电影|说电影|影视剪辑|电影剪辑/;
+
+export function isExplainerItem(
+  item: Pick<VideoItem, 'name' | 'typeName' | 'classText' | 'remarks'>
+): boolean {
+  return (
+    EXPLAINER_PATTERN.test(item.name || '') ||
+    EXPLAINER_PATTERN.test(item.typeName || '') ||
+    EXPLAINER_PATTERN.test(item.classText || '') ||
+    EXPLAINER_PATTERN.test(item.remarks || '')
+  );
+}
+
+let explainerFilterEnabled = true;
+
+/** 由设置同步：是否过滤解说 / 速看等非原片内容（默认开启） */
+export function setExplainerFilter(enabled: boolean): void {
+  explainerFilterEnabled = enabled;
+}
+
 export async function fetchPage(
   source: SourceConfig,
   options: { page?: number; typeId?: string; keyword?: string } = {}
@@ -243,9 +267,12 @@ export async function fetchPage(
   const url = apiUrl(source.api, params);
   const data = await requestEnvelope(url, source.name);
   const list = Array.isArray(data.list) ? data.list : [];
+  const normalized = list.map((raw) => normalizeItem(raw, source.id));
+  const items = explainerFilterEnabled ? normalized.filter((item) => !isExplainerItem(item)) : normalized;
+  const total = Number(data.total) || list.length;
   return {
-    items: list.map((raw) => normalizeItem(raw, source.id)),
-    total: Number(data.total) || list.length,
+    items,
+    total: Math.max(0, total - (normalized.length - items.length)),
     page: Number(data.page) || page,
     pagecount: Number(data.pagecount) || 1,
   };

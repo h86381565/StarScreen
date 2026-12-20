@@ -9,6 +9,7 @@ import React, {
 } from 'react';
 import { bridge } from '../bridge';
 import { BUILTIN_SOURCES, CUSTOM_SOURCE_COLORS } from '../config/sources';
+import { setExplainerFilter } from '../services/api';
 import type {
   AppInfo,
   CustomSource,
@@ -28,6 +29,7 @@ export const DEFAULT_SETTINGS: Settings = {
   enabledSources: {},
   customSources: [],
   searchHistory: [],
+  filterExplainers: true,
 };
 
 interface ToastItem {
@@ -121,6 +123,8 @@ function sanitizeSettings(input: unknown): Settings {
     enabledSources:
       raw.enabledSources && typeof raw.enabledSources === 'object' ? { ...raw.enabledSources } : {},
     customSources,
+    filterExplainers:
+      typeof raw.filterExplainers === 'boolean' ? raw.filterExplainers : DEFAULT_SETTINGS.filterExplainers,
     searchHistory: Array.isArray(raw.searchHistory)
       ? raw.searchHistory.filter((x): x is string => typeof x === 'string').slice(0, 12)
       : [],
@@ -165,6 +169,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   });
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const settingsRef = useRef<Settings>(DEFAULT_SETTINGS);
+  // 同步解说版过滤开关，确保子视图首次请求（fetchPage）前已生效
+  setExplainerFilter(settings.filterExplainers);
   const [favorites, setFavorites] = useState<FavoriteItem[]>([]);
   const favoritesRef = useRef<FavoriteItem[]>([]);
   const [history, setHistory] = useState<HistoryItem[]>([]);
