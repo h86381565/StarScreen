@@ -10,3 +10,4 @@ Thumbs.db
 .e2e/
 screenshots/
 !docs/screenshots/
+.workbuddy/
