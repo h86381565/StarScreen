@@ -13,6 +13,7 @@ import {
   PictureInPicture2,
   Play,
   RotateCcw,
+  Scaling,
   ShieldCheck,
   SkipForward,
   Sun,
@@ -23,7 +24,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { getDefaultLineIndex, isLikelyMediaUrl } from '../services/api';
-import type { PlaybackSession } from '../types';
+import type { PlaybackSession, VideoFit } from '../types';
 import { clamp, formatTime } from '../utils/format';
 
 interface PlayerViewProps {
@@ -42,6 +43,93 @@ const BRIGHTNESS_MIN = 0.5;
 const BRIGHTNESS_MAX = 2;
 const BRIGHTNESS_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 const BRIGHTNESS_SAVE_DELAY_MS = 260;
+
+/** 画面适配方式 */
+const FIT_OPTIONS: Array<{ value: VideoFit; label: string; hint: string }> = [
+  { value: 'cover', label: '铺满窗口', hint: '填满整个窗口、不留黑边（会裁掉少量边缘）' },
+  { value: 'contain', label: '完整显示', hint: '保留全部画面，窗口比例不符时会出现黑边' },
+  { value: 'crop169', label: '裁切为 16:9', hint: '按 16:9 居中裁切后铺满窗口' },
+  { value: 'crop43', label: '裁切为 4:3', hint: '按 4:3 居中裁切后铺满窗口' },
+  { value: 'crop219', label: '裁切为 21:9', hint: '按 21:9 居中裁切后铺满窗口' },
+];
+
+interface CropRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+const FULL_CROP: CropRect = { x: 0, y: 0, w: 1, h: 1 };
+
+/**
+ * 采样当前视频帧，检测片源自带的黑边（上下 / 左右）。
+ * 抽样到 160px 宽的小画布逐行逐列统计近黑像素，只有连续黑边占该维度 1.5% 以上、
+ * 且保留画面不少于 55% 时才认为有效，避免把暗场景误判成黑边。
+ */
+function detectVideoBars(video: HTMLVideoElement): CropRect | null {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh || video.readyState < 2) return null;
+  const W = 160;
+  const H = Math.max(8, Math.round((vh / vw) * W));
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+  try {
+    ctx.drawImage(video, 0, 0, W, H);
+  } catch {
+    return null;
+  }
+  let data: Uint8ClampedArray;
+  try {
+    data = ctx.getImageData(0, 0, W, H).data;
+  } catch {
+    return null;
+  }
+  const rowBlack: boolean[] = new Array(H).fill(true);
+  const colBlack: boolean[] = new Array(W).fill(true);
+  const DARK = 22;
+  for (let y = 0; y < H; y += 1) {
+    let dark = 0;
+    for (let x = 0; x < W; x += 1) {
+      const i = (y * W + x) * 4;
+      if (Math.max(data[i], data[i + 1], data[i + 2]) < DARK) dark += 1;
+    }
+    rowBlack[y] = dark >= W * 0.97;
+  }
+  for (let x = 0; x < W; x += 1) {
+    let dark = 0;
+    for (let y = 0; y < H; y += 1) {
+      const i = (y * W + x) * 4;
+      if (Math.max(data[i], data[i + 1], data[i + 2]) < DARK) dark += 1;
+    }
+    colBlack[x] = dark >= H * 0.97;
+  }
+  let top = 0;
+  while (top < H && rowBlack[top]) top += 1;
+  let bottom = 0;
+  while (bottom < H - top && rowBlack[H - 1 - bottom]) bottom += 1;
+  let left = 0;
+  while (left < W && colBlack[left]) left += 1;
+  let right = 0;
+  while (right < W - left && colBlack[W - 1 - right]) right += 1;
+
+  const minRow = Math.max(1, Math.round(H * 0.015));
+  const minCol = Math.max(1, Math.round(W * 0.015));
+  if (top < minRow) top = 0;
+  if (bottom < minRow) bottom = 0;
+  if (left < minCol) left = 0;
+  if (right < minCol) right = 0;
+  if (top === 0 && bottom === 0 && left === 0 && right === 0) return null;
+
+  const cw = W - left - right;
+  const ch = H - top - bottom;
+  if (cw < W * 0.55 || ch < H * 0.55) return null;
+  return { x: left / W, y: top / H, w: cw / W, h: ch / H };
+}
 /** 播放中短暂卡顿（< 600ms）不弹出“正在缓冲”，避免提示反复闪现 */
 const SPINNER_DELAY_MS = 600;
 
@@ -93,12 +181,15 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
   const [volume, setVolume] = useState(clamp(settings.defaultVolume, 0, 1));
   const [muted, setMuted] = useState(false);
   const [brightness, setBrightness] = useState(clamp(settings.playerBrightness ?? 1, BRIGHTNESS_MIN, BRIGHTNESS_MAX));
+  const [stageSize, setStageSize] = useState({ w: 0, h: 0 });
+  const [videoSize, setVideoSize] = useState({ w: 0, h: 0 });
+  const [bars, setBars] = useState<CropRect>(FULL_CROP);
   const [speed, setSpeed] = useState(1);
   const [levels, setLevels] = useState<QualityOption[]>([]);
   const [manualLevel, setManualLevel] = useState(-1);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [menu, setMenu] = useState<'speed' | 'quality' | 'brightness' | null>(null);
+  const [menu, setMenu] = useState<'speed' | 'quality' | 'brightness' | 'fit' | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [pipActive, setPipActive] = useState(false);
   const [dragRatio, setDragRatio] = useState<number | null>(null);
@@ -115,6 +206,8 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
   const speedRef = useRef(speed);
   const brightnessRef = useRef(brightness);
   const brightnessSaveRef = useRef<number | null>(null);
+  const barProbeTokenRef = useRef(0);
+  const barProbedRef = useRef(false);
   const updateSettingsRef = useRef(updateSettings);
   updateSettingsRef.current = updateSettings;
   const volumeRef = useRef(volume);
@@ -234,12 +327,95 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
     if (!opts?.silent) toastRef.current(`画面亮度 ${Math.round(next * 100)}%`, 'info');
   }, []);
 
+  /* ---------------- 画面适配：舞台尺寸、视频原生尺寸、片源黑边检测 ---------------- */
+  const syncVideoSize = useCallback(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const w = video.videoWidth;
+    const h = video.videoHeight;
+    if (w > 0 && h > 0) {
+      setVideoSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    }
+  }, []);
+
+  /** 起播后延迟采样一帧，检测片源自带黑边；每个片源只成功检测一次 */
+  const probeBars = useCallback(() => {
+    if (barProbedRef.current) return;
+    const token = ++barProbeTokenRef.current;
+    window.setTimeout(() => {
+      if (token !== barProbeTokenRef.current) return;
+      const video = videoRef.current;
+      if (!video || video.readyState < 2 || !video.videoWidth) return;
+      const detected = detectVideoBars(video);
+      if (token !== barProbeTokenRef.current) return;
+      if (detected) {
+        barProbedRef.current = true;
+        setBars(detected);
+      }
+    }, 420);
+  }, []);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      setStageSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  /**
+   * 按舞台尺寸与视频原生尺寸计算 <video> 的实际位置 / 大小：
+   * 先取有效画面区域（去除片源黑边与按比例裁切），再按铺满 / 完整显示缩放，
+   * 使画面精确居中，避免浏览器默认 contain 在比例不符时留下黑边。
+   */
+  const layout = useMemo(() => {
+    const { w: sw, h: sh } = stageSize;
+    const { w: vw, h: vh } = videoSize;
+    if (!sw || !sh || !vw || !vh) return null;
+    const fit = settings.playerFit;
+    const base = settings.playerAutoCrop && bars !== FULL_CROP ? bars : FULL_CROP;
+    let cx = base.x * vw;
+    let cy = base.y * vh;
+    let cw = base.w * vw;
+    let ch = base.h * vh;
+    const fixedRatio = fit === 'crop169' ? 16 / 9 : fit === 'crop43' ? 4 / 3 : fit === 'crop219' ? 21 / 9 : 0;
+    if (fixedRatio > 0) {
+      if (cw / ch > fixedRatio) {
+        const nw = ch * fixedRatio;
+        cx += (cw - nw) / 2;
+        cw = nw;
+      } else {
+        const nh = cw / fixedRatio;
+        cy += (ch - nh) / 2;
+        ch = nh;
+      }
+    }
+    const contain = fit === 'contain';
+    const scale = contain ? Math.min(sw / cw, sh / ch) : Math.max(sw / cw, sh / ch);
+    return {
+      width: vw * scale,
+      height: vh * scale,
+      left: sw / 2 - (cx + cw / 2) * scale,
+      top: sh / 2 - (cy + ch / 2) * scale,
+    };
+  }, [stageSize, videoSize, bars, settings.playerFit, settings.playerAutoCrop]);
+
   /* ---------------- 播放核心：根据线路 / 剧集 / 重试创建 HLS 或直连视频 ---------------- */
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
 
     destroyHls();
+    barProbeTokenRef.current += 1;
+    barProbedRef.current = false;
+    setBars(FULL_CROP);
+    setVideoSize({ w: 0, h: 0 });
     setError(null);
     setWaiting(true);
     showSpinnerNow();
@@ -292,6 +468,8 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
         progressRef.current.currentTime = video.currentTime || 0;
         setCurrentTime(video.currentTime || 0);
       }
+      setVideoSize({ w: video.videoWidth, h: video.videoHeight });
+      probeBars();
       void video.play().catch(() => undefined);
     };
 
@@ -707,6 +885,10 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
     const dur = Number.isFinite(video.duration) ? video.duration : 0;
     progressRef.current.duration = dur;
     setDuration(dur);
+    if (video.videoWidth > 0 && video.videoHeight > 0) {
+      setVideoSize({ w: video.videoWidth, h: video.videoHeight });
+    }
+    probeBars();
   }
 
   function handleProgress() {
@@ -888,6 +1070,20 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
   const currentQualityLabel =
     manualLevel === -1 ? '自动' : levels.find((l) => l.index === manualLevel)?.label || '自动';
   const isHiddenControls = !controlsVisible;
+  const videoStyle: CSSProperties = {};
+  if (layout) {
+    videoStyle.width = `${layout.width}px`;
+    videoStyle.height = `${layout.height}px`;
+    videoStyle.left = `${layout.left}px`;
+    videoStyle.top = `${layout.top}px`;
+    videoStyle.right = 'auto';
+    videoStyle.bottom = 'auto';
+    videoStyle.objectFit = 'fill';
+    videoStyle.maxWidth = 'none';
+    videoStyle.maxHeight = 'none';
+  }
+  if (brightness !== 1) videoStyle.filter = `brightness(${brightness})`;
+  const currentFitLabel = FIT_OPTIONS.find((o) => o.value === settings.playerFit)?.label || '铺满窗口';
 
   return (
     <div
@@ -899,7 +1095,7 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
       <video
         ref={videoRef}
         className="player-video"
-        style={brightness === 1 ? undefined : { filter: `brightness(${brightness})` }}
+        style={videoStyle}
         playsInline
         onClick={togglePlay}
         onDoubleClick={toggleFullscreen}
@@ -914,6 +1110,8 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
           setError(null);
           setPlaying(true);
           hideSpinner();
+          syncVideoSize();
+          probeBars();
         }}
         onWaiting={() => {
           if (error) return;
@@ -1256,6 +1454,50 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
               <ListVideo size={19} />
               <span>选集</span>
             </button>
+
+            <div className="pc-menu-wrap">
+              <button
+                type="button"
+                className={`pc-btn pc-btn-text ${menu === 'fit' ? 'is-active' : ''}`}
+                onClick={() => setMenu(menu === 'fit' ? null : 'fit')}
+                title={`画面适配：${currentFitLabel}`}
+              >
+                <Scaling size={18} />
+                <span>画面</span>
+              </button>
+              {menu === 'fit' ? (
+                <div className="pc-popover pc-popover-fit">
+                  <div className="pc-popover-title">画面适配</div>
+                  {FIT_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      className={`pc-option ${settings.playerFit === opt.value ? 'is-active' : ''}`}
+                      onClick={() => updateSettings({ playerFit: opt.value })}
+                      title={opt.hint}
+                    >
+                      <span>{opt.label}</span>
+                      {settings.playerFit === opt.value ? <Check size={15} /> : null}
+                    </button>
+                  ))}
+                  <div className="pc-popover-sep" />
+                  <button
+                    type="button"
+                    className={`pc-option ${settings.playerAutoCrop ? 'is-active' : ''}`}
+                    onClick={() => updateSettings({ playerAutoCrop: !settings.playerAutoCrop })}
+                    title="自动识别并裁掉片源自带的上下 / 左右黑边"
+                  >
+                    <span>自动裁片源黑边</span>
+                    {settings.playerAutoCrop ? <Check size={15} /> : null}
+                  </button>
+                  <div className="pc-fit-hint">
+                    {settings.playerFit === 'contain'
+                      ? '完整显示：窗口比例不符时仍会有黑边'
+                      : '画面已铺满窗口，不留黑边'}
+                  </div>
+                </div>
+              ) : null}
+            </div>
 
             <div className="pc-menu-wrap">
               <button

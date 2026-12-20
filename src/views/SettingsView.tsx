@@ -28,7 +28,7 @@ import {
 import { bridge, isElectron } from '../bridge';
 import { DEFAULT_SETTINGS, useApp } from '../context/AppContext';
 import { fetchClasses } from '../services/api';
-import type { SourceConfig } from '../types';
+import type { SourceConfig, VideoFit } from '../types';
 import { LogoMark } from '../components/Logo';
 
 const SHORTCUTS: Array<[string, string]> = [
@@ -417,6 +417,41 @@ export function SettingsView() {
                 />
                 <span className="setting-inline-val">{Math.round((settings.playerBrightness ?? 1) * 100)}%</span>
               </div>
+            </div>
+
+            <div className="setting-row">
+              <div>
+                <strong>画面适配</strong>
+                <p>默认铺满窗口、不留黑边；「完整显示」保留全部画面，窗口比例不符时上下 / 左右会出现黑边</p>
+              </div>
+              <div className="setting-inline-buttons">
+                {(
+                  [
+                    ['cover', '铺满窗口'],
+                    ['contain', '完整显示'],
+                  ] as Array<[VideoFit, string]>
+                ).map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    className={`btn btn-sm ${settings.playerFit === value ? 'btn-primary' : 'btn-ghost'}`}
+                    onClick={() => updateSettings({ playerFit: value })}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div>
+                <strong>自动裁剪片源黑边</strong>
+                <p>起播后自动识别并裁掉片源自带的上下 / 左右黑边，宽银幕电影也能铺满画面</p>
+              </div>
+              <Toggle
+                checked={settings.playerAutoCrop}
+                onChange={(next) => updateSettings({ playerAutoCrop: next })}
+              />
             </div>
 
             <div className="shortcut-block">

@@ -26,6 +26,8 @@ export const DEFAULT_SETTINGS: Settings = {
   proxyEnabled: true,
   defaultVolume: 0.85,
   playerBrightness: 1,
+  playerFit: 'cover',
+  playerAutoCrop: true,
   activeSourceId: 'ffzy',
   enabledSources: {},
   customSources: [],
@@ -128,6 +130,16 @@ function sanitizeSettings(input: unknown): Settings {
       typeof raw.playerBrightness === 'number' && raw.playerBrightness >= 0.5 && raw.playerBrightness <= 2
         ? Math.round(raw.playerBrightness * 100) / 100
         : DEFAULT_SETTINGS.playerBrightness,
+    playerFit:
+      raw.playerFit === 'cover' ||
+      raw.playerFit === 'contain' ||
+      raw.playerFit === 'crop169' ||
+      raw.playerFit === 'crop43' ||
+      raw.playerFit === 'crop219'
+        ? raw.playerFit
+        : DEFAULT_SETTINGS.playerFit,
+    playerAutoCrop:
+      typeof raw.playerAutoCrop === 'boolean' ? raw.playerAutoCrop : DEFAULT_SETTINGS.playerAutoCrop,
     activeSourceId: typeof raw.activeSourceId === 'string' ? raw.activeSourceId : DEFAULT_SETTINGS.activeSourceId,
     enabledSources:
       raw.enabledSources && typeof raw.enabledSources === 'object' ? { ...raw.enabledSources } : {},

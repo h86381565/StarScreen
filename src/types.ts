@@ -94,12 +94,18 @@ export interface VideoItem {
   lines: PlayLine[];
 }
 
+/** 播放器画面适配：铺满窗口 / 完整显示 / 按固定比例裁切后铺满 */
+export type VideoFit = 'cover' | 'contain' | 'crop169' | 'crop43' | 'crop219';
+
 export interface Settings {
   autoNext: boolean;
   rememberProgress: boolean;
   proxyEnabled: boolean;
   defaultVolume: number;
   playerBrightness: number;
+  playerFit: VideoFit;
+  /** 自动检测并裁掉片源自带的上下 / 左右黑边 */
+  playerAutoCrop: boolean;
   activeSourceId: string;
   enabledSources: Record<string, boolean>;
   customSources: CustomSource[];
