@@ -206,13 +206,13 @@ export const SECTIONS: Record<SectionKey, SectionDef> = {
       { id: '31', name: '欧美动漫' },
     ],
   },
-  doc: {
-    key: 'doc',
-    label: '纪录片',
-    title: '纪录片频道',
-    subtitle: '自然、历史与人文纪实影像',
-    aliases: ['纪录片', '记录片'],
-    fallback: [{ id: '21', name: '纪录片' }],
+  ethics: {
+    key: 'ethics',
+    label: '伦理片',
+    title: '伦理片频道',
+    subtitle: '日韩伦理、情感纠葛与话题佳作',
+    aliases: ['伦理片', '理论片', '伦理剧', '情色片', '福利片', '三级片', 'R级片'],
+    fallback: [{ id: '34', name: '伦理片' }],
   },
   short: {
     key: 'short',
@@ -229,7 +229,7 @@ export const SECTION_LIST: SectionDef[] = [
   SECTIONS.series,
   SECTIONS.variety,
   SECTIONS.anime,
-  SECTIONS.doc,
+  SECTIONS.ethics,
   SECTIONS.short,
 ];
 

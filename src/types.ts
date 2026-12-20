@@ -55,7 +55,7 @@ export interface CustomSource {
   api: string;
 }
 
-export type SectionKey = 'movie' | 'series' | 'variety' | 'anime' | 'doc' | 'short';
+export type SectionKey = 'movie' | 'series' | 'variety' | 'anime' | 'ethics' | 'short';
 
 export interface Episode {
   name: string;

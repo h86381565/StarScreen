@@ -2,6 +2,7 @@ import {
   Clapperboard,
   Compass,
   Film,
+  Flame,
   Heart,
   History,
   Mic,
@@ -9,7 +10,6 @@ import {
   Sparkles,
   Tv,
   Zap,
-  Radio,
   RefreshCw,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
@@ -33,7 +33,7 @@ const CATEGORY_ITEMS: Array<{ section: SectionKey; label: string; icon: LucideIc
   { section: 'series', label: '剧集', icon: Tv },
   { section: 'variety', label: '综艺', icon: Mic },
   { section: 'anime', label: '动漫', icon: Sparkles },
-  { section: 'doc', label: '纪录片', icon: Radio },
+  { section: 'ethics', label: '伦理片', icon: Flame },
   { section: 'short', label: '短剧', icon: Zap },
 ];
 
