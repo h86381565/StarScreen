@@ -20,16 +20,16 @@ const UPSTREAM_TIMEOUT = 30000;
 const httpAgent = new http.Agent({
   keepAlive: true,
   keepAliveMsecs: 60000,
-  maxSockets: 24,
-  maxFreeSockets: 12,
+  maxSockets: 48,
+  maxFreeSockets: 24,
   scheduling: 'lifo',
   timeout: 60000,
 });
 const httpsAgent = new https.Agent({
   keepAlive: true,
   keepAliveMsecs: 60000,
-  maxSockets: 24,
-  maxFreeSockets: 12,
+  maxSockets: 48,
+  maxFreeSockets: 24,
   scheduling: 'lifo',
   maxCachedSessions: 100,
   timeout: 60000,
@@ -189,11 +189,19 @@ function createMediaProxy(options = {}) {
    */
   /** 预取并发：慢速小站总带宽有限（实测约 100 KB/s），4 路即可跑满且每路更快完成；
    *  快 CDN（每连接 > 140 KB/s）按实测自适应上调到 10 路，进一步提高聚合带宽 */
-  const PREFETCH_CONCURRENCY_MIN = 4;
-  const PREFETCH_CONCURRENCY_MAX = 10;
+  const PREFETCH_CONCURRENCY_MIN = 6;
+  const PREFETCH_CONCURRENCY_MAX = 12;
   const PREFETCH_CONCURRENCY_FAST_KBPS = 140;
   const PREFETCH_AHEAD_VOD = 14;
   const PREFETCH_AHEAD_LIVE = 3;
+  /** 跳转（快进/快退）后紧随其后的若干分片也走多连接分段下载，尽快把缓冲垫起来 */
+  const PREFETCH_AHEAD_FAST = 2;
+  /** 多连接分块并行下载：首批并发请求的块大小 */
+  const FAST_RANGE_BLOCK = 96 * 1024;
+  /** 单个分片最多切成几段并发下载 */
+  const FAST_RANGE_PARTS = 4;
+  /** 超出首批块范围后的剩余部分，每段目标大小（用于决定切几段） */
+  const FAST_RANGE_UNIT = 128 * 1024;
   const SEGMENT_CACHE_MAX_BYTES = 128 * 1024 * 1024;
   const SEGMENT_CACHE_MAX_ENTRIES = 160;
   const SEGMENT_CACHE_TTL = 5 * 60 * 1000;
@@ -217,6 +225,16 @@ function createMediaProxy(options = {}) {
   let prefetchConcurrency = PREFETCH_CONCURRENCY_MIN;
   /** 最近几个预取分片的每连接速度（KB/s），用于自适应调整预取并发 */
   const recentSegSpeeds = [];
+  /** 已确认不支持 Range 请求的 CDN 主机：后续紧急分片直接走单连接，避免无畏的分段请求 */
+  const noRangeHosts = new Set();
+  function hostOf(url) {
+    try {
+      return new URL(url).host;
+    } catch {
+      return '';
+    }
+  }
+
   /** 预取失败的分片冷却表：url -> 可再次预取的时间戳，避免坏分片被无限重试 */
   const segmentFailures = new Map();
   /** AES-128 密钥缓存：url -> { at, status, body, contentType } */
@@ -288,8 +306,235 @@ function createMediaProxy(options = {}) {
     }
   }
 
-  /** 拉取并缓存单个分片；并发请求复用同一记录（rec.promise）。返回 rec。 */
-  function ensureSegment(url, referer, plKey) {
+  /** 分片数据块：计入缓存统计并实时回传给正在等待的播放器（tee 边下边播） */
+  function emitChunk(rec, chunk) {
+    if (rec.aborted || !chunk || chunk.length === 0) return;
+    rec.received += chunk.length;
+    rec.chunks.push(chunk);
+    for (const client of rec.clients) {
+      try {
+        if (!client.writableEnded && !client.destroyed) client.write(chunk);
+      } catch {
+        // 客户端已断开，忽略；上游继续下载用于缓存
+      }
+    }
+  }
+
+  /** 分片下载完成：标记就绪、回收缓存，并按单连接速度自适应调整预取并发 */
+  function finishSegment(rec, body) {
+    rec.body = body;
+    rec.chunks = null;
+    rec.state = 'ready';
+    rec.at = Date.now();
+    rec.seq = ++segmentSeq;
+    segmentCacheBytes += body.length;
+    evictSegments();
+    if (rec.prefetched && body.length > 4096) {
+      const speedKBs = body.length / Math.max(1, Date.now() - rec.startedAt);
+      recentSegSpeeds.push(speedKBs);
+      if (recentSegSpeeds.length > 6) recentSegSpeeds.shift();
+      if (recentSegSpeeds.length >= 3) {
+        const avg = recentSegSpeeds.reduce((sum, v) => sum + v, 0) / recentSegSpeeds.length;
+        prefetchConcurrency = avg >= PREFETCH_CONCURRENCY_FAST_KBPS ? PREFETCH_CONCURRENCY_MAX : PREFETCH_CONCURRENCY_MIN;
+      }
+    }
+  }
+
+  /** 单连接整片下载：预取 / 起播 / 上游不支持 Range 时的回退路径 */
+  async function consumeSingle(rec, upstream, url) {
+    if (rec.aborted) {
+      upstream.resume();
+      throw new Error('prefetch aborted');
+    }
+    const status = upstream.statusCode || 502;
+    const ct = String(upstream.headers['content-type'] || '');
+    if (status < 200 || status >= 300 || upstream.headers['content-encoding']) {
+      upstream.resume();
+      throw new Error(`upstream status ${status}`);
+    }
+    // 部分 CDN 对 .ts 返回 application/octet-stream，保持上游类型；无类型时按扩展名猜
+    rec.contentType = ct && !/octet-stream/i.test(ct) ? ct : guessSegmentType(url);
+    rec.status = status;
+    await new Promise((resolveBody, rejectBody) => {
+      upstream.on('data', (chunk) => {
+        if (rec.aborted) return;
+        if (rec.received + chunk.length > SEGMENT_MAX_BYTES) {
+          upstream.destroy();
+          rejectBody(new Error('segment too large'));
+          return;
+        }
+        emitChunk(rec, chunk);
+      });
+      upstream.on('error', rejectBody);
+      upstream.on('end', () => resolveBody(null));
+    });
+    if (rec.aborted) throw new Error('prefetch aborted');
+    finishSegment(rec, Buffer.concat(rec.chunks, rec.received));
+  }
+
+  /**
+   * 多连接分块并行下载（免探测）：采集站 CDN 普遍限制单连接速度（实测 40~100 KB/s），
+   * 但并发连接可叠加带宽。用于播放器正在等待的紧急分片（起播首片、快进/快退落点及其后 2 片）：
+   * 同时发出 4 个 96KB 的 Range 请求，首个响应头里的 Content-Range 即给出分片总长度，
+   * 若分片更大则把剩余字节再切成若干段并发拉取；各块按字节顺序边到边回传给播放器（tee）
+   * 并按序合并。实测慢源大分片 16.6s -> 4s、300KB 分片 3~5s -> 1.4~2s。
+   * 上游不支持 Range（返回 200 / 异常状态）且尚未输出数据时，由外层回退单连接整片下载。
+   */
+  function consumeStriped(rec, url, referer) {
+    const P = FAST_RANGE_PARTS;
+    const BLOCK = FAST_RANGE_BLOCK;
+    return new Promise((resolve, reject) => {
+      let total = 0;
+      let tailStarted = false;
+      let nextOut = 0;
+      let pending = 0;
+      let done = false;
+      const ready = [];
+
+      const destroyParts = () => {
+        for (const handle of rec.rangedHandles) {
+          try {
+            if (handle.req) handle.req.destroy();
+          } catch {
+            // ignore
+          }
+          try {
+            if (handle.resp) handle.resp.destroy();
+          } catch {
+            // ignore
+          }
+        }
+        rec.rangedHandles.clear();
+      };
+      const fail = (err) => {
+        if (done) return;
+        done = true;
+        destroyParts();
+        reject(err);
+      };
+      const finish = () => {
+        if (done) return;
+        done = true;
+        destroyParts();
+        finishSegment(rec, Buffer.concat(rec.chunks, rec.received));
+        resolve();
+      };
+      const flush = () => {
+        let progressed = true;
+        while (progressed && !done) {
+          progressed = false;
+          for (let i = 0; i < ready.length; i += 1) {
+            const part = ready[i];
+            if (part.end < nextOut) {
+              ready.splice(i, 1);
+              progressed = true;
+              break;
+            }
+            if (part.start <= nextOut) {
+              ready.splice(i, 1);
+              const buf = part.start < nextOut ? part.buf.subarray(nextOut - part.start) : part.buf;
+              nextOut = part.end + 1;
+              emitChunk(rec, buf);
+              progressed = true;
+              break;
+            }
+          }
+        }
+      };
+      const startTail = () => {
+        if (tailStarted || done) return;
+        tailStarted = true;
+        const tailStart = P * BLOCK;
+        if (tailStart >= total) return;
+        const rest = total - tailStart;
+        const n = Math.max(1, Math.min(P, Math.ceil(rest / FAST_RANGE_UNIT)));
+        for (let i = 0; i < n; i += 1) {
+          const a = tailStart + Math.floor((rest * i) / n);
+          const b = tailStart + Math.floor((rest * (i + 1)) / n) - 1;
+          requestPart(a, b);
+        }
+      };
+      const settle = () => {
+        if (done) return;
+        if (rec.aborted) {
+          fail(new Error('prefetch aborted'));
+          return;
+        }
+        if (total > 0 && nextOut >= total) {
+          finish();
+          return;
+        }
+        if (pending > 0) return;
+        if (total > 0 && !tailStarted) {
+          startTail();
+          if (pending > 0) return;
+        }
+        fail(new Error('range download incomplete'));
+      };
+      const requestPart = (start, end) => {
+        pending += 1;
+        const handle = { req: null, resp: null };
+        openUpstream(url, { headers: { ...mediaHeaders(referer), Range: `bytes=${start}-${end}` } })
+          .then(async (result) => {
+            handle.req = result.req;
+            handle.resp = result.response;
+            const upstream = result.response;
+            if (done || rec.aborted) {
+              upstream.resume();
+              return;
+            }
+            rec.rangedHandles.add(handle);
+            if (!rec.contentType) rec.contentType = guessSegmentType(url);
+            const st = upstream.statusCode || 0;
+            if (st === 200) {
+              // 上游忽略 Range 返回整片：标记该站不支持分段，由外层回退单连接
+              noRangeHosts.add(hostOf(url));
+              upstream.resume();
+              throw new Error('range unsupported');
+            }
+            if (st === 416) {
+              // 请求的块已越过文件末尾（分片比首批 6 块更小）：忽略，等待其余块完成
+              upstream.resume();
+              return;
+            }
+            const mm = String(upstream.headers['content-range'] || '').match(/bytes\s+(\d+)-(\d+)\/(\d+)/i);
+            if (st !== 206 || !mm || Number(mm[1]) !== start) {
+              upstream.resume();
+              throw new Error(`range part status ${st}`);
+            }
+            const gotEnd = Number(mm[2]);
+            const gotTotal = Number(mm[3]);
+            if (gotTotal > 0 && total === 0) {
+              total = gotTotal;
+              startTail();
+            }
+            const realEnd = Math.min(gotEnd, total > 0 ? total - 1 : gotEnd);
+            const need = realEnd - start + 1;
+            const buf = await bufferStream(upstream, need + 1024);
+            if (buf.length < need) throw new Error('range part short');
+            ready.push({ start, end: realEnd, buf: buf.length > need ? buf.subarray(0, need) : buf });
+            flush();
+          })
+          .catch((err) => {
+            if (!done) fail(err);
+          })
+          .finally(() => {
+            rec.rangedHandles.delete(handle);
+            pending -= 1;
+            if (!done) settle();
+          });
+      };
+
+      for (let i = 0; i < P; i += 1) requestPart(i * BLOCK, (i + 1) * BLOCK - 1);
+    });
+  }
+
+  /**
+   * 拉取并缓存单个分片；并发请求复用同一记录（rec.promise）。返回 rec。
+   * opts.fast=true 表示播放器正在等待该分片（起播首片 / 快进落点），
+   * 优先尝试多连接 Range 分段下载；上游不支持 Range 时自动回退单连接整片下载。
+   */
+  function ensureSegment(url, referer, plKey, opts = {}) {
     const existing = segmentCache.get(url);
     if (existing) {
       if (existing.state === 'ready' && Date.now() - existing.at <= SEGMENT_CACHE_TTL) {
@@ -319,76 +564,58 @@ function createMediaProxy(options = {}) {
       clientWait: 0,
       startedAt: Date.now(),
       prefetched: false,
+      ranged: false,
+      rangedHandles: new Set(),
       promise: null,
     };
     rec.promise = new Promise((resolve, reject) => {
-      openUpstream(url, { headers: mediaHeaders(referer) })
-        .then(async (result) => {
-          rec.req = result.req;
-          const upstream = result.response;
-          rec.resp = upstream;
-          if (rec.aborted) {
-            upstream.resume();
-            throw new Error('prefetch aborted');
-          }
-          const status = upstream.statusCode || 502;
-          const ct = String(upstream.headers['content-type'] || '');
-          if (status < 200 || status >= 300 || upstream.headers['content-encoding']) {
-            upstream.resume();
-            throw new Error(`upstream status ${status}`);
-          }
-          // 部分 CDN 对 .ts 返回 application/octet-stream，保持上游类型；无类型时按扩展名猜
-          rec.contentType = ct && !/octet-stream/i.test(ct) ? ct : guessSegmentType(url);
-          rec.status = status;
-
-          const body = await new Promise((resolveBody, rejectBody) => {
-            upstream.on('data', (chunk) => {
-              if (rec.aborted) return;
-              rec.received += chunk.length;
-              if (rec.received > SEGMENT_MAX_BYTES) {
-                upstream.destroy();
-                rejectBody(new Error('segment too large'));
-                return;
+      const run = async () => {
+        if (opts.fast && !noRangeHosts.has(hostOf(url))) {
+          try {
+            rec.ranged = true;
+            rec.status = 200;
+            await consumeStriped(rec, url, referer);
+            return;
+          } catch (err) {
+            if (rec.aborted) throw err;
+            // 已向播放器输出过部分数据则不能重下整片（会重复字节），直接报错让 hls.js 重试
+            if (rec.received > 0) throw err;
+            // 尚未输出任何数据（如上游不支持 Range）：记录并回退单连接整片下载
+            noRangeHosts.add(hostOf(url));
+            for (const handle of rec.rangedHandles) {
+              try {
+                if (handle.req) handle.req.destroy();
+              } catch {
+                // ignore
               }
-              rec.chunks.push(chunk);
-              // 正在等待该分片的播放器：边下边回传（tee），无需等整片下载完成
-              for (const client of rec.clients) {
-                try {
-                  if (!client.writableEnded && !client.destroyed) client.write(chunk);
-                } catch {
-                  // 客户端已断开，忽略；上游继续下载用于缓存
-                }
+              try {
+                if (handle.resp) handle.resp.destroy();
+              } catch {
+                // ignore
               }
-            });
-            upstream.on('error', rejectBody);
-            upstream.on('end', () => resolveBody(Buffer.concat(rec.chunks, rec.received)));
-          });
-          if (rec.aborted) throw new Error('prefetch aborted');
-          rec.body = body;
-          rec.chunks = null;
-          rec.state = 'ready';
-          rec.at = Date.now();
-          rec.seq = ++segmentSeq;
-          segmentCacheBytes += body.length;
-          evictSegments();
-          // 记录预取分片的每连接速度，自适应调整预取并发
-          if (rec.prefetched && body.length > 4096) {
-            const speedKBs = body.length / Math.max(1, Date.now() - rec.startedAt);
-            recentSegSpeeds.push(speedKBs);
-            if (recentSegSpeeds.length > 6) recentSegSpeeds.shift();
-            if (recentSegSpeeds.length >= 3) {
-              const avg = recentSegSpeeds.reduce((sum, v) => sum + v, 0) / recentSegSpeeds.length;
-              prefetchConcurrency = avg >= PREFETCH_CONCURRENCY_FAST_KBPS ? PREFETCH_CONCURRENCY_MAX : PREFETCH_CONCURRENCY_MIN;
             }
+            rec.rangedHandles.clear();
+            rec.chunks = [];
+            rec.received = 0;
+            rec.ranged = false;
+            rec.status = 200;
+            rec.contentType = '';
           }
-          resolve(rec);
-        })
-        .catch((err) => {
+        }
+        const result = await openUpstream(url, { headers: mediaHeaders(referer) });
+        rec.req = result.req;
+        rec.resp = result.response;
+        await consumeSingle(rec, result.response, url);
+      };
+      run().then(
+        () => resolve(rec),
+        (err) => {
           rec.state = 'error';
           rec.chunks = null;
           removeSegment(url, rec);
           reject(err);
-        });
+        }
+      );
     });
     rec.promise.catch(() => undefined);
     segmentCache.set(url, rec);
@@ -406,6 +633,21 @@ function createMediaProxy(options = {}) {
       if (rec.resp) rec.resp.destroy(new Error('prefetch aborted'));
     } catch {
       // ignore
+    }
+    if (rec.rangedHandles && rec.rangedHandles.size > 0) {
+      for (const handle of rec.rangedHandles) {
+        try {
+          if (handle.req) handle.req.destroy(new Error('prefetch aborted'));
+        } catch {
+          // ignore
+        }
+        try {
+          if (handle.resp) handle.resp.destroy(new Error('prefetch aborted'));
+        } catch {
+          // ignore
+        }
+      }
+      rec.rangedHandles.clear();
     }
   }
 
@@ -425,7 +667,7 @@ function createMediaProxy(options = {}) {
       const failedUntil = segmentFailures.get(task.url);
       if (failedUntil && failedUntil > Date.now()) continue;
       prefetchRunning += 1;
-      const rec = ensureSegment(task.url, pl.referer, pl.key);
+      const rec = ensureSegment(task.url, pl.referer, pl.key, { fast: !!task.fast });
       rec.prefetched = true;
       rec.promise
         .then(() => {
@@ -456,7 +698,7 @@ function createMediaProxy(options = {}) {
       const failedUntil = segmentFailures.get(url);
       if (failedUntil && failedUntil > Date.now()) continue;
       pl.queued.add(i);
-      prefetchQueue.push({ pl, index: i, url, prio: i });
+      prefetchQueue.push({ pl, index: i, url, prio: i, fast: !pl.live && i <= (pl.fastUntil || -1) });
     }
     pumpPrefetch();
   }
@@ -483,14 +725,43 @@ function createMediaProxy(options = {}) {
           prefetchQueue.splice(i, 1);
         }
       }
-      for (const rec of segmentCache.values()) {
-        if (rec.state === 'loading' && rec.plKey !== pl.key && rec.clientWait === 0) abortSegment(rec);
+      for (const rec of [...segmentCache.values()]) {
+        if (rec.state === 'loading' && rec.plKey !== pl.key && rec.clientWait === 0) {
+          abortSegment(rec);
+          if (segmentCache.get(rec.url) === rec) segmentCache.delete(rec.url);
+        }
       }
       activePlaylistKey = pl.key;
       prunePlaylists();
     }
     pl.activeAt = Date.now();
     scheduleAhead(pl);
+  }
+
+  /**
+   * 快进 / 快退后调用：丢弃旧位置排队中的预取任务，并中止仍在下载的旧位置分片，
+   * 立即把并发连接与带宽让给新位置（否则旧位置的预取会占用名额数秒，拖慢落点起播）。
+   */
+  function cancelForJump(pl) {
+    const ahead = pl.live ? PREFETCH_AHEAD_LIVE : PREFETCH_AHEAD_VOD;
+    const keepLo = pl.cursor + 1;
+    const keepHi = pl.cursor + ahead;
+    for (let i = prefetchQueue.length - 1; i >= 0; i -= 1) {
+      const task = prefetchQueue[i];
+      if (task.pl !== pl) continue;
+      if (task.index >= keepLo && task.index <= keepHi) continue;
+      pl.queued.delete(task.index);
+      prefetchQueue.splice(i, 1);
+    }
+    for (const rec of [...segmentCache.values()]) {
+      if (rec.state !== 'loading' || rec.plKey !== pl.key || rec.clientWait > 0) continue;
+      const owner = segmentOwner.get(rec.url);
+      if (!owner || owner.pl !== pl) continue;
+      if (owner.index >= keepLo && owner.index <= keepHi) continue;
+      abortSegment(rec);
+      // 未完成的在途分片直接移出缓存，后续需要时重新发起；其 promise 结算时会归还并发名额
+      if (segmentCache.get(rec.url) === rec) segmentCache.delete(rec.url);
+    }
   }
 
   /** 播放器已取走第 index 个分片，清理比它更早、不会再被用到的缓存 */
@@ -552,6 +823,8 @@ function createMediaProxy(options = {}) {
       cursor: inheritedCursor,
       activeAt: Date.now(),
       queued: new Set(),
+      /** 该序号及以内的后续分片优先走多连接分段下载（快进落点起立即垫高缓冲） */
+      fastUntil: -1,
     };
     playlists.set(key, pl);
     segments.forEach((url, index) => {
@@ -577,7 +850,18 @@ function createMediaProxy(options = {}) {
     // 列表末尾重复拼接的分片 URL 绑定在首次出现的序号上；播放到片尾重复段时
     // 不要因此把 cursor 拉回开头，否则会重新预取已播放过的分片
     if (pl.cursor !== owner.index && owner.index >= pl.cursor - 6) {
+      const prevCursor = pl.cursor;
+      // 一次跳超过 2 个分片（含续播从片头跳到中段）视为快进 / 快退：
+      // 旧位置的预取全部作废，立即为新位置预取并优先走多连接分段下载
+      const jumped = prevCursor >= 0 ? Math.abs(owner.index - prevCursor) > 2 : owner.index > 2;
       pl.cursor = owner.index;
+      if (jumped) {
+        pl.fastUntil = owner.index + PREFETCH_AHEAD_FAST;
+        cancelForJump(pl);
+        trimBehind(pl, owner.index - 6);
+      } else if (prevCursor < 0) {
+        pl.fastUntil = Math.max(pl.fastUntil, owner.index + 1);
+      }
       for (let i = prefetchQueue.length - 1; i >= 0; i -= 1) {
         const task = prefetchQueue[i];
         if (task.pl === pl && task.index < pl.cursor) {
@@ -587,9 +871,11 @@ function createMediaProxy(options = {}) {
       }
     }
     activatePlaylist(pl);
-    const rec = ensureSegment(target, referer, pl.key);
+    // 播放器正在等待的分片（落点 / 起播首片）直接走多连接分段下载
+    const rec = ensureSegment(target, referer, pl.key, { fast: !pl.live });
     rec.clientWait += 1;
     let client = null;
+    let clientCounted = true;
     try {
       if (rec.state === 'ready' && rec.body) {
         trimBehind(pl, owner.index - 6);
@@ -617,7 +903,26 @@ function createMediaProxy(options = {}) {
       }
       client = res;
       rec.clients.add(client);
-      const onClose = () => rec.clients.delete(client);
+      const onClose = () => {
+        rec.clients.delete(client);
+        // 播放器提前断开（如快进时 hls.js 中止旧分片请求）：立即归还等待计数，
+        // 若该分片不是预取任务且已不在当前预取窗口内，则中止上游下载，把带宽让给新位置
+        if (!res.writableEnded && clientCounted) {
+          clientCounted = false;
+          rec.clientWait = Math.max(0, rec.clientWait - 1);
+          if (rec.state === 'loading' && !rec.prefetched && rec.clientWait === 0) {
+            const recOwner = segmentOwner.get(rec.url);
+            const recPl = recOwner && recOwner.pl;
+            const ahead = recPl ? (recPl.live ? PREFETCH_AHEAD_LIVE : PREFETCH_AHEAD_VOD) : 0;
+            const inWindow =
+              recPl && recPl.key === activePlaylistKey && recOwner.index >= recPl.cursor && recOwner.index <= recPl.cursor + ahead;
+            if (!inWindow) {
+              abortSegment(rec);
+              if (segmentCache.get(rec.url) === rec) segmentCache.delete(rec.url);
+            }
+          }
+        }
+      };
       res.once('close', onClose);
       await rec.promise;
       rec.clients.delete(client);
@@ -633,7 +938,7 @@ function createMediaProxy(options = {}) {
         res.destroy();
       }
     } finally {
-      rec.clientWait = Math.max(0, rec.clientWait - 1);
+      if (clientCounted) rec.clientWait = Math.max(0, rec.clientWait - 1);
     }
     return true;
   }
