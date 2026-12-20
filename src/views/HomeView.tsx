@@ -216,7 +216,7 @@ export function HomeView({ onOpenDetail, onOpenCategory, onPlayItem }: HomeViewP
         const classes = await fetchClasses(source).catch(() => []);
         const rows = await Promise.all(
           THEME_CONFIG.map(async (cfg) => {
-            const categories = resolveSectionCategories(cfg.section, classes);
+            const categories = resolveSectionCategories(cfg.section, classes, source.skipCategories);
             const category =
               cfg.prefer.map((name) => categories.find((c) => c.name === name)).find(Boolean) || categories[0];
             if (!category) return null;

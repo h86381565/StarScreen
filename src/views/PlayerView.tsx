@@ -26,7 +26,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { getDefaultLineIndex, isLikelyMediaUrl } from '../services/api';
-import type { PictureRepair, PlaybackSession, VideoFit } from '../types';
+import type { PictureRepair, PlaybackSession, VideoFit, VideoItem } from '../types';
 import { clamp, formatTime } from '../utils/format';
 
 interface PlayerViewProps {
@@ -34,6 +34,10 @@ interface PlayerViewProps {
   onClose: () => void;
   /** 片源失效时，按片名跳转到全局聚合搜索查找其他数据源的可用版本 */
   onSearchOther?: (query: string) => void;
+  /** 片源 404 / 失效时自动在其他已启用数据源中查找同名可播版本 */
+  onFallback?: (item: VideoItem, episodeIndex: number, triedSources: string[]) => Promise<PlaybackSession | null>;
+  /** 自动换源成功后切换到新会话（由上层替换 playback 状态） */
+  onSwitchSession?: (session: PlaybackSession) => void;
 }
 
 interface QualityOption {
@@ -182,7 +186,7 @@ function buildQualityOptions(rawLevels: Array<{ height?: number; bitrate?: numbe
   return options;
 }
 
-export function PlayerView({ session, onClose, onSearchOther }: PlayerViewProps) {
+export function PlayerView({ session, onClose, onSearchOther, onFallback, onSwitchSession }: PlayerViewProps) {
   const { settings, updateSettings, recordHistory, flushHistory, toast, proxyUrl, info, sources } = useApp();
   const item = session.item;
   const initialLineIndex = item.lines[session.lineIndex] ? session.lineIndex : getDefaultLineIndex(item.lines);
@@ -226,6 +230,9 @@ export function PlayerView({ session, onClose, onSearchOther }: PlayerViewProps)
   const [dragRatio, setDragRatio] = useState<number | null>(null);
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
   const [retryKey, setRetryKey] = useState(0);
+  const [fallbackState, setFallbackState] = useState<'idle' | 'searching' | 'none'>('idle');
+  const fallbackTriedRef = useRef(false);
+  const aliveRef = useRef(true);
 
   const pendingSeekRef = useRef(session.startTime && session.startTime > 5 ? session.startTime : 0);
   const completedRef = useRef(false);
@@ -583,6 +590,23 @@ export function PlayerView({ session, onClose, onSearchOther }: PlayerViewProps)
         setWaiting(false);
         setPlaying(false);
         hideSpinner();
+        // 片源本身失效（m3u8 404 等）时，自动到其他已启用数据源找同名可播版本
+        if (manifestFailed && onFallback && onSwitchSession && !fallbackTriedRef.current) {
+          fallbackTriedRef.current = true;
+          setFallbackState('searching');
+          onFallback(item, episodeIndex, session.triedSources || [])
+            .then((next) => {
+              if (!aliveRef.current) return;
+              if (!next) {
+                setFallbackState('none');
+                return;
+              }
+              onSwitchSession(next);
+            })
+            .catch(() => {
+              if (aliveRef.current) setFallbackState('none');
+            });
+        }
       });
       hls.on(Hls.Events.MEDIA_ATTACHED, () => {
         hls.loadSource(proxiedUrl);
@@ -611,7 +635,9 @@ export function PlayerView({ session, onClose, onSearchOther }: PlayerViewProps)
 
   /* ---------------- 离开播放器时保存进度 ---------------- */
   useEffect(() => {
+    aliveRef.current = true;
     return () => {
+      aliveRef.current = false;
       persistProgressRef.current?.();
       flushHistoryRef.current?.();
       if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
@@ -1263,6 +1289,15 @@ export function PlayerView({ session, onClose, onSearchOther }: PlayerViewProps)
           </div>
           <h3>无法播放此视频</h3>
           <p>{error}</p>
+          {fallbackState === 'searching' ? (
+            <p className="player-error-hint">
+              <Loader2 size={14} className="spin" />
+              正在其他数据源中查找同名可播影片…
+            </p>
+          ) : null}
+          {fallbackState === 'none' && onFallback ? (
+            <p className="player-error-hint">其他数据源未找到同名可播版本，可点击下方「搜索其他资源」手动查找。</p>
+          ) : null}
           {line ? (
             <span className="player-error-line">
               当前线路：{line.name} · {episode?.name || '正片'}

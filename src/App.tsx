@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
-import { fetchDetail, getDefaultLineIndex } from './services/api';
+import { fetchDetail, findFallbackPlayback, getDefaultLineIndex } from './services/api';
 import type { HistoryItem, PlaybackSession, Route, VideoItem } from './types';
 import { LogoMark } from './components/Logo';
 import { Sidebar } from './components/Sidebar';
@@ -72,6 +72,22 @@ function AppShell() {
       return { past: [...s.past, s.present], present: next, future: [] };
     });
   }, []);
+
+  const switchPlayback = useCallback((next: PlaybackSession) => {
+    setPlayback(next);
+  }, []);
+
+  /** 当前片源 404 / 失效时，自动在其他已启用数据源中查找同名可播版本 */
+  const handleFallback = useCallback(
+    async (item: VideoItem, episodeIndex: number, triedSources: string[]) => {
+      const next = await findFallbackPlayback(sources, item, episodeIndex, triedSources);
+      if (!next) return null;
+      const target = sources.find((s) => s.id === next.item.sourceId);
+      toast(`「${item.name}」原片源已失效，已自动切换到 ${target?.name || '其他数据源'}`, 'info');
+      return next;
+    },
+    [sources, toast]
+  );
 
   const handleSearch = useCallback((keyword: string) => {
     const query = keyword.trim();
@@ -255,6 +271,8 @@ function AppShell() {
           key={`${playback.item.sourceId}-${playback.item.id}`}
           session={playback}
           onClose={() => setPlayback(null)}
+          onFallback={handleFallback}
+          onSwitchSession={switchPlayback}
           onSearchOther={(query) => {
             setPlayback(null);
             handleSearch(query);

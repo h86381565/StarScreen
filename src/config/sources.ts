@@ -93,6 +93,8 @@ export const BUILTIN_SOURCES: SourceSeed[] = [
     builtin: true,
     tag: '专区',
     color: '#fb7185',
+    // 该分类仍指向已下线的旧 CDN（抽样 5 条仅 1 条可拉流），从频道筛选中隐藏
+    skipCategories: ['三级伦理'],
   },
   {
     id: 'huosu',
@@ -101,6 +103,8 @@ export const BUILTIN_SOURCES: SourceSeed[] = [
     builtin: true,
     tag: '伦理',
     color: '#e879f9',
+    // 韩国 / 日本 / 西方伦理 三个分类抽样全部 404，仅保留国产 / 香港 / 台湾伦理
+    skipCategories: ['韩国伦理', '日本伦理', '西方伦理'],
   },
   {
     id: 'hehe',
@@ -109,6 +113,9 @@ export const BUILTIN_SOURCES: SourceSeed[] = [
     builtin: true,
     tag: '综合',
     color: '#60a5fa',
+    // 嘿嘿自有分类（走 v.heicdn.com）基本可播；从火速同步来的旧伦理分类多为 404，
+    // 另「日本AV」「传媒厂商」分类列表为空，一并隐藏
+    skipCategories: ['三级伦理', '韩国伦理', '日本伦理', '西方伦理', '日本AV', '传媒厂商'],
   },
 ];
 
@@ -247,16 +254,10 @@ export const SECTIONS: Record<SectionKey, SectionDef> = {
       '福利片',
       '三级片',
       'R级片',
-      '三级伦理',
-      '国产伦理',
-      '香港伦理',
-      '台湾伦理',
-      '韩国伦理',
-      '日本伦理',
-      '西方伦理',
-      '欧美伦理',
-      '亚洲伦理',
-      // 专区 / 传媒类采集站分类（滴滴资源、火速资源、嘿嘿资源等）
+      // 专区 / 传媒类采集站分类（滴滴资源、火速资源、嘿嘿资源等）。
+      // 这些站的「伦理」分类名（三级伦理 / 韩国伦理 / 日本伦理 / 西方伦理）多指向已下线的
+      // 旧 CDN，因此把仍可播的专区 / 传媒 / 无码有码分类排在前面，
+      // 这样「全部」聚合与前几个分类胶囊优先落在可播内容上。
       '国产专区',
       '国产视频',
       '国产自拍',
@@ -322,6 +323,16 @@ export const SECTIONS: Record<SectionKey, SectionDef> = {
       '鸡教练',
       '刘玥',
       '米菲兔',
+      // 旧版伦理分类：火速资源仍在使用（国产 / 香港 / 台湾伦理可播），排在最后
+      '三级伦理',
+      '国产伦理',
+      '香港伦理',
+      '台湾伦理',
+      '韩国伦理',
+      '日本伦理',
+      '西方伦理',
+      '欧美伦理',
+      '亚洲伦理',
     ],
     fallback: [{ id: '34', name: '伦理片' }],
   },
@@ -352,14 +363,23 @@ export function isSectionKey(value: string): value is SectionKey {
  * 把当前数据源的分类列表映射成界面使用的子分类（按别名白名单顺序），
  * 避免不同采集站分类 ID 顺序差异导致筛选项错位。
  */
-export function resolveSectionCategories(section: SectionKey, classes: ClassItem[]): ClassItem[] {
+export function resolveSectionCategories(
+  section: SectionKey,
+  classes: ClassItem[],
+  skipNames?: string[]
+): ClassItem[] {
   const def = SECTIONS[section];
+  const skip = new Set(skipNames || []);
+  const usable = classes.filter((cls) => cls && cls.name && !skip.has(cls.name));
   const matched: ClassItem[] = [];
   const seen = new Set<string>();
+  const seenNames = new Set<string>();
   for (const alias of def.aliases) {
-    for (const cls of classes) {
-      if (cls.name === alias && !seen.has(cls.id)) {
+    for (const cls of usable) {
+      // 同一名称在部分源里对应多个分类 ID（如嘿嘿资源的两个「水果派解说」），只保留第一个
+      if (cls.name === alias && !seen.has(cls.id) && !seenNames.has(cls.name)) {
         seen.add(cls.id);
+        seenNames.add(cls.name);
         matched.push(cls);
       }
     }
@@ -367,8 +387,8 @@ export function resolveSectionCategories(section: SectionKey, classes: ClassItem
   if (matched.length > 0) return matched;
   // 非标准分类体系的采集源（如专区类站点，分类 ID 从 20 起）：若标准 fallback ID
   // 在该源中不存在，则直接展示该源的真实分类，避免整个频道空白。
-  if (classes.length > 0 && !def.fallback.some((fb) => classes.some((cls) => cls.id === fb.id))) {
-    const real = classes.filter((cls) => cls && cls.name && !/教程|公告|合作/.test(cls.name));
+  if (usable.length > 0 && !def.fallback.some((fb) => classes.some((cls) => cls.id === fb.id))) {
+    const real = usable.filter((cls) => !/教程|公告|合作/.test(cls.name));
     if (real.length > 0) return real;
   }
   return def.fallback;

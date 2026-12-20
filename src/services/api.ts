@@ -1,5 +1,5 @@
 import { bridge } from '../bridge';
-import type { ClassItem, Episode, PlayLine, SourceConfig, VideoItem } from '../types';
+import type { ClassItem, Episode, PlayLine, PlaybackSession, SourceConfig, VideoItem } from '../types';
 
 type RawRecord = Record<string, any>;
 
@@ -392,4 +392,56 @@ export function getDefaultLineIndex(lines: PlayLine[], preferredRawName?: string
   }
   const playable = lines.findIndex((line) => line.playable);
   return playable >= 0 ? playable : 0;
+}
+
+/**
+ * 当前片源失效（m3u8 404 等）时，在其他已启用数据源中查找同名且存在可播线路的影片。
+ * 仅接受归一化片名完全一致的条目（避免播到不相干的片段）；各数据源并行检索，
+ * 任意一个源先验证到可播版本即刻返回，避免被慢源拖住。
+ */
+export async function findFallbackPlayback(
+  sources: SourceConfig[],
+  item: VideoItem,
+  episodeIndex: number,
+  triedSources: string[] = []
+): Promise<PlaybackSession | null> {
+  const exclude = new Set([item.sourceId, ...triedSources]);
+  const candidates = sources.filter((s) => s.enabled && !exclude.has(s.id));
+  const target = normalizeKeyword(item.name);
+  if (candidates.length === 0 || !target) return null;
+  return new Promise((resolve) => {
+    let pending = candidates.length;
+    let settled = false;
+    const finish = (value: PlaybackSession | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    for (const source of candidates) {
+      void (async () => {
+        try {
+          const list = await searchSource(source, item.name);
+          const hit = list.find((x) => normalizeKeyword(x.name) === target);
+          if (hit) {
+            const detail = await fetchDetail(source, hit.id);
+            const lineIndex = getDefaultLineIndex(detail.lines);
+            const line = detail.lines[lineIndex];
+            if (line && line.playable && line.episodes.length > 0) {
+              finish({
+                item: detail,
+                lineIndex,
+                episodeIndex: Math.min(Math.max(0, episodeIndex), line.episodes.length - 1),
+                triedSources: [...triedSources, item.sourceId],
+              });
+            }
+          }
+        } catch {
+          // 该源不可用 / 无匹配，继续等其他源
+        } finally {
+          pending -= 1;
+          if (pending === 0) finish(null);
+        }
+      })();
+    }
+  });
 }

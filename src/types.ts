@@ -47,6 +47,8 @@ export interface SourceConfig {
   tag?: string;
   color: string;
   enabled: boolean;
+  /** 该源中已知失效 / 空白的分类名：频道子分类映射时隐藏，避免点进全是 404 的分类 */
+  skipCategories?: string[];
 }
 
 export interface CustomSource {
@@ -164,6 +166,8 @@ export interface PlaybackSession {
   lineIndex: number;
   episodeIndex: number;
   startTime?: number;
+  /** 自动换源时记录已经尝试过的数据源，避免在数据源之间来回跳转 */
+  triedSources?: string[];
 }
 
 export type Route =

@@ -63,9 +63,9 @@ export function CategoryView({ section, onOpenDetail }: CategoryViewProps) {
         let cats: ClassItem[];
         try {
           const classes = await fetchClasses(source);
-          cats = resolveSectionCategories(section, classes);
+          cats = resolveSectionCategories(section, classes, source.skipCategories);
         } catch {
-          cats = resolveSectionCategories(section, []);
+          cats = resolveSectionCategories(section, [], source.skipCategories);
         }
         if (rid !== runIdRef.current) return;
         setCategories(cats);

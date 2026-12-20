@@ -3727,6 +3727,14 @@ input[type="range"].pc-repair-slider::-webkit-slider-thumb:hover {
   color: rgba(255, 255, 255, 0.45);
 }
 
+.player-error-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.62);
+}
+
 .player-error-actions {
   display: flex;
   justify-content: center;
