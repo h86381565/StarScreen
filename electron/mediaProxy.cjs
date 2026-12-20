@@ -136,7 +136,7 @@ function openUpstream(urlStr, { method = 'GET', headers = {}, redirects = 0 } = 
           openUpstream(next, { method, headers, redirects: redirects + 1 }).then(resolve, reject);
           return;
         }
-        resolve({ response: upstream, finalUrl: parsed.toString() });
+        resolve({ response: upstream, finalUrl: parsed.toString(), req });
       }
     );
     req.on('socket', (socket) => {
@@ -178,6 +178,337 @@ function createMediaProxy() {
     };
   }
 
+  /* ---------------- 分片并行预取缓存 ----------------
+   * 免费采集源 CDN 普遍对单连接限速（实测约 0.2~0.3 MB/s），与片源码率接近时
+   * 串行拉分片必然周期性卡顿；而同一 CDN 4~6 路并发聚合可到 0.65~0.8 MB/s。
+   * 这里在拿到媒体播放列表后，直接并行预取接下来若干个 .ts/.m4s 分片并缓存，
+   * 播放器请求分片时若已就绪即刻返回，从而把“边下边播”变成“预取后播”。
+   */
+  const PREFETCH_CONCURRENCY = 4;
+  const PREFETCH_AHEAD_VOD = 8;
+  const PREFETCH_AHEAD_LIVE = 3;
+  const SEGMENT_CACHE_MAX_BYTES = 96 * 1024 * 1024;
+  const SEGMENT_CACHE_MAX_ENTRIES = 96;
+  const SEGMENT_CACHE_TTL = 5 * 60 * 1000;
+  const SEGMENT_MAX_BYTES = 64 * 1024 * 1024;
+  const PLAYLIST_IDLE_MS = 10 * 60 * 1000;
+  const SEGMENT_RETRY_COOLDOWN = 15000;
+
+  /** url -> { state:'loading'|'ready'|'error', at, seq, body, contentType, status, waiters, req, resp, plKey, promise } */
+  const segmentCache = new Map();
+  let segmentCacheBytes = 0;
+  let segmentSeq = 0;
+  /** playlist key -> { key, segments, referer, live, cursor, activeAt, queued } */
+  const playlists = new Map();
+  /** 分片 url -> { pl, index } */
+  const segmentOwner = new Map();
+  let activePlaylistKey = '';
+  const prefetchQueue = [];
+  let prefetchRunning = 0;
+  /** 预取失败的分片冷却表：url -> 可再次预取的时间戳，避免坏分片被无限重试 */
+  const segmentFailures = new Map();
+
+  function guessSegmentType(url) {
+    const path = String(url).split('?')[0].split('#')[0];
+    const ext = (path.split('.').pop() || '').toLowerCase();
+    if (ext === 'ts') return 'video/mp2t';
+    if (ext === 'm4s' || ext === 'mp4' || ext === 'm4v') return 'video/iso.segment';
+    if (ext === 'aac') return 'audio/aac';
+    if (ext === 'webm') return 'video/webm';
+    return 'application/octet-stream';
+  }
+
+  function removeSegment(url, rec) {
+    const current = segmentCache.get(url);
+    if (current !== rec) return;
+    if (rec.state === 'ready' && rec.body) segmentCacheBytes = Math.max(0, segmentCacheBytes - rec.body.length);
+    segmentCache.delete(url);
+  }
+
+  function evictSegments() {
+    if (segmentCacheBytes <= SEGMENT_CACHE_MAX_BYTES && segmentCache.size <= SEGMENT_CACHE_MAX_ENTRIES) return;
+    const ready = [];
+    for (const rec of segmentCache.values()) {
+      if (rec.state === 'ready') ready.push(rec);
+    }
+    ready.sort((a, b) => a.seq - b.seq);
+    for (const rec of ready) {
+      if (segmentCacheBytes <= SEGMENT_CACHE_MAX_BYTES && segmentCache.size <= SEGMENT_CACHE_MAX_ENTRIES) break;
+      removeSegment(rec.url, rec);
+    }
+  }
+
+  /** 拉取并缓存单个分片；并发请求复用同一记录（rec.promise）。返回 rec。 */
+  function ensureSegment(url, referer, plKey) {
+    const existing = segmentCache.get(url);
+    if (existing) {
+      if (existing.state === 'ready' && Date.now() - existing.at <= SEGMENT_CACHE_TTL) {
+        existing.seq = ++segmentSeq;
+        return existing;
+      }
+      if (existing.state === 'loading') return existing;
+      removeSegment(url, existing);
+    }
+    segmentFailures.delete(url);
+
+    const rec = {
+      url,
+      plKey: plKey || '',
+      state: 'loading',
+      at: Date.now(),
+      seq: ++segmentSeq,
+      body: null,
+      contentType: '',
+      status: 200,
+      req: null,
+      resp: null,
+      aborted: false,
+      clientWait: 0,
+      promise: null,
+    };
+    rec.promise = new Promise((resolve, reject) => {
+      openUpstream(url, { headers: mediaHeaders(referer) })
+        .then(async (result) => {
+          rec.req = result.req;
+          const upstream = result.response;
+          rec.resp = upstream;
+          if (rec.aborted) {
+            upstream.resume();
+            throw new Error('prefetch aborted');
+          }
+          const status = upstream.statusCode || 502;
+          const ct = String(upstream.headers['content-type'] || '');
+          if (status < 200 || status >= 300 || upstream.headers['content-encoding']) {
+            upstream.resume();
+            throw new Error(`upstream status ${status}`);
+          }
+          const body = await bufferStream(upstream, SEGMENT_MAX_BYTES);
+          if (rec.aborted) throw new Error('prefetch aborted');
+          rec.body = body;
+          // 部分 CDN 对 .ts 返回 application/octet-stream，保持上游类型；无类型时按扩展名猜
+          rec.contentType = ct && !/octet-stream/i.test(ct) ? ct : guessSegmentType(url);
+          rec.status = status;
+          rec.state = 'ready';
+          rec.at = Date.now();
+          rec.seq = ++segmentSeq;
+          segmentCacheBytes += body.length;
+          evictSegments();
+          resolve(rec);
+        })
+        .catch((err) => {
+          rec.state = 'error';
+          removeSegment(url, rec);
+          reject(err);
+        });
+    });
+    rec.promise.catch(() => undefined);
+    segmentCache.set(url, rec);
+    return rec;
+  }
+
+  function abortSegment(rec) {
+    rec.aborted = true;
+    try {
+      if (rec.req) rec.req.destroy(new Error('prefetch aborted'));
+    } catch {
+      // ignore
+    }
+    try {
+      if (rec.resp) rec.resp.destroy(new Error('prefetch aborted'));
+    } catch {
+      // ignore
+    }
+  }
+
+  function pumpPrefetch() {
+    while (prefetchRunning < PREFETCH_CONCURRENCY && prefetchQueue.length > 0) {
+      let best = 0;
+      for (let i = 1; i < prefetchQueue.length; i += 1) {
+        if (prefetchQueue[i].prio < prefetchQueue[best].prio) best = i;
+      }
+      const task = prefetchQueue.splice(best, 1)[0];
+      const pl = task.pl;
+      pl.queued.delete(task.index);
+      if (pl.key !== activePlaylistKey) continue;
+      if (task.index < pl.cursor) continue;
+      const cached = segmentCache.get(pl.segments[task.index]);
+      if (cached && (cached.state === 'ready' || cached.state === 'loading')) continue;
+      const failedUntil = segmentFailures.get(task.url);
+      if (failedUntil && failedUntil > Date.now()) continue;
+      prefetchRunning += 1;
+      const rec = ensureSegment(task.url, pl.referer, pl.key);
+      rec.promise
+        .then(() => {
+          prefetchRunning -= 1;
+          scheduleAhead(pl);
+        })
+        .catch(() => {
+          if (!rec.aborted) {
+            if (segmentFailures.size > 300) segmentFailures.clear();
+            segmentFailures.set(task.url, Date.now() + SEGMENT_RETRY_COOLDOWN);
+          }
+          prefetchRunning -= 1;
+          scheduleAhead(pl);
+        });
+    }
+  }
+
+  function scheduleAhead(pl) {
+    if (!pl || pl.key !== activePlaylistKey) return;
+    const ahead = pl.live ? PREFETCH_AHEAD_LIVE : PREFETCH_AHEAD_VOD;
+    const first = Math.max(0, pl.cursor + 1);
+    const last = Math.min(pl.segments.length - 1, pl.cursor + ahead);
+    for (let i = first; i <= last; i += 1) {
+      if (pl.queued.has(i)) continue;
+      const url = pl.segments[i];
+      const cached = segmentCache.get(url);
+      if (cached && (cached.state === 'ready' || cached.state === 'loading')) continue;
+      const failedUntil = segmentFailures.get(url);
+      if (failedUntil && failedUntil > Date.now()) continue;
+      pl.queued.add(i);
+      prefetchQueue.push({ pl, index: i, url, prio: i });
+    }
+    pumpPrefetch();
+  }
+
+  function prunePlaylists() {
+    const now = Date.now();
+    for (const [key, pl] of playlists) {
+      if (key === activePlaylistKey) continue;
+      if (now - pl.activeAt < PLAYLIST_IDLE_MS) continue;
+      for (const url of pl.segments) {
+        const owner = segmentOwner.get(url);
+        if (owner && owner.pl === pl) segmentOwner.delete(url);
+      }
+      playlists.delete(key);
+    }
+  }
+
+  function activatePlaylist(pl) {
+    if (activePlaylistKey !== pl.key) {
+      // 丢弃其他（旧）播放列表还在排队/下载中的预取任务，避免切换剧集或清晰度后继续占用带宽
+      for (let i = prefetchQueue.length - 1; i >= 0; i -= 1) {
+        if (prefetchQueue[i].pl !== pl) {
+          prefetchQueue[i].pl.queued.delete(prefetchQueue[i].index);
+          prefetchQueue.splice(i, 1);
+        }
+      }
+      for (const rec of segmentCache.values()) {
+        if (rec.state === 'loading' && rec.plKey !== pl.key && rec.clientWait === 0) abortSegment(rec);
+      }
+      activePlaylistKey = pl.key;
+      prunePlaylists();
+    }
+    pl.activeAt = Date.now();
+    scheduleAhead(pl);
+  }
+
+  /** 播放器已取走第 index 个分片，清理比它更早、不会再被用到的缓存 */
+  function trimBehind(pl, beforeIndex) {
+    const end = Math.min(beforeIndex, pl.segments.length);
+    for (let i = 0; i < end; i += 1) {
+      const url = pl.segments[i];
+      const rec = segmentCache.get(url);
+      if (rec && rec.state === 'ready' && rec.plKey === pl.key) removeSegment(url, rec);
+    }
+  }
+
+  function parsePlaylistSegments(text, baseUrl) {
+    const segments = [];
+    let live = true;
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line) continue;
+      if (line.startsWith('#')) {
+        if (line.startsWith('#EXT-X-ENDLIST')) live = false;
+        continue;
+      }
+      segments.push(resolveUrl(line, baseUrl));
+    }
+    return { segments, live };
+  }
+
+  /** 注册媒体播放列表（提取分片清单并建立 分片URL -> 所属列表/序号 的映射） */
+  function registerPlaylist(key, text, finalUrl, referer) {
+    // 主播放列表（多清晰度索引）不预取；等播放器选中具体子列表后再注册
+    if (/#EXT-X-STREAM-INF|#EXT-X-I-FRAME-STREAM-INF/i.test(text)) return null;
+    // 字节范围分片 / 重复 URL 分片依赖 Range 语义，跳过预取，走原始透传
+    if (/#EXT-X-BYTERANGE/i.test(text)) return null;
+    const { segments, live } = parsePlaylistSegments(text, finalUrl);
+    if (segments.length === 0) return null;
+    if (new Set(segments).size !== segments.length) return null;
+    const prev = playlists.get(key);
+    let inheritedCursor = -1;
+    if (prev) {
+      // 直播列表刷新时尽量沿用当前播放位置
+      if (prev.live && prev.cursor >= 0) {
+        const idx = segments.indexOf(prev.segments[prev.cursor]);
+        if (idx >= 0) inheritedCursor = idx;
+      }
+      for (const url of prev.segments) {
+        const owner = segmentOwner.get(url);
+        if (owner && owner.pl === prev) segmentOwner.delete(url);
+      }
+      for (let i = prefetchQueue.length - 1; i >= 0; i -= 1) {
+        if (prefetchQueue[i].pl === prev) prefetchQueue.splice(i, 1);
+      }
+    }
+    const pl = {
+      key,
+      segments,
+      referer,
+      live,
+      cursor: inheritedCursor,
+      activeAt: Date.now(),
+      queued: new Set(),
+    };
+    playlists.set(key, pl);
+    segments.forEach((url, index) => segmentOwner.set(url, { pl, index }));
+    return pl;
+  }
+
+  async function serveSegment(req, res, target, referer) {
+    const owner = segmentOwner.get(target);
+    if (!owner) return false;
+    const pl = owner.pl;
+    if (pl.cursor !== owner.index) {
+      pl.cursor = owner.index;
+      for (let i = prefetchQueue.length - 1; i >= 0; i -= 1) {
+        const task = prefetchQueue[i];
+        if (task.pl === pl && task.index < pl.cursor) {
+          pl.queued.delete(task.index);
+          prefetchQueue.splice(i, 1);
+        }
+      }
+    }
+    activatePlaylist(pl);
+    const rec = ensureSegment(target, referer, pl.key);
+    rec.clientWait += 1;
+    try {
+      await rec.promise;
+      trimBehind(pl, owner.index - 6);
+      if (res.writableEnded) return true;
+      res.writeHead(rec.status || 200, corsHeaders({
+        'Content-Type': rec.contentType || guessSegmentType(target),
+        'Content-Length': String(rec.body.length),
+        'Cache-Control': 'no-store',
+        'X-Starscreen-Cache': 'segment',
+      }));
+      res.end(rec.body);
+    } catch (err) {
+      if (!res.headersSent) {
+        res.writeHead(502, corsHeaders({ 'Content-Type': 'text/plain; charset=utf-8' }));
+        res.end(`Upstream segment error: ${err && err.message ? err.message : 'unknown'}`);
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+    } finally {
+      rec.clientWait = Math.max(0, rec.clientWait - 1);
+    }
+    return true;
+  }
+
+
   /**
    * 拉取并重写一个 m3u8 播放列表（带缓存与并发合并）。
    * 返回值：{ status, contentType, body } ；若上游返回的不是 m3u8 返回 null。
@@ -198,6 +529,8 @@ function createMediaProxy() {
     const entry = { at: Date.now(), status, contentType: 'application/vnd.apple.mpegurl; charset=utf-8', body: rewritten };
     if (cacheKey) cacheSet(cacheKey, entry);
     if (result.finalUrl !== targetUrl) cacheSet(`${result.finalUrl}#${referer}`, entry);
+    const pl = registerPlaylist(cacheKey || `${targetUrl}#${referer}`, text, result.finalUrl, referer);
+    if (pl) activatePlaylist(pl);
     return entry;
   }
 
@@ -285,6 +618,12 @@ function createMediaProxy() {
       }
     }
 
+    // 1.5) 已登记播放列表的分片：走并行预取缓存（已预取的分片即刻返回）
+    if (method === 'GET' && !req.headers.range && segmentOwner.has(target.toString())) {
+      const handled = await serveSegment(req, res, target.toString(), referer);
+      if (handled) return;
+    }
+
     // 2) 通用媒体 / 无扩展名的播放列表转发
     const upstreamHeaders = mediaHeaders(referer);
     if (req.headers.range) upstreamHeaders.Range = String(req.headers.range);
@@ -335,6 +674,8 @@ function createMediaProxy() {
         cacheSet(cacheKey, entry);
         if (result.finalUrl !== target.toString()) cacheSet(`${result.finalUrl}#${referer}`, entry);
       }
+      const pl = registerPlaylist(cacheKey || `${target.toString()}#${referer}`, text, result.finalUrl, referer);
+      if (pl) activatePlaylist(pl);
       sendEntry(res, entry, 'miss');
       return;
     }

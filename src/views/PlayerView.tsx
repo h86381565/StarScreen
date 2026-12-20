@@ -36,6 +36,8 @@ interface QualityOption {
 }
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+/** 播放中短暂卡顿（< 600ms）不弹出“正在缓冲”，避免提示反复闪现 */
+const SPINNER_DELAY_MS = 600;
 
 function buildQualityOptions(rawLevels: Array<{ height?: number; bitrate?: number }>): QualityOption[] {
   const sorted = rawLevels
@@ -77,6 +79,7 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
   const [episodeIndex, setEpisodeIndex] = useState(initialEpisodeIndex);
   const [playing, setPlaying] = useState(false);
   const [waiting, setWaiting] = useState(true);
+  const [spinner, setSpinner] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -172,6 +175,30 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
     }
   }, []);
 
+  /* 缓冲提示防抖：起播/切集/出错立即显示或隐藏；播放中的瞬时卡顿延迟显示 */
+  const spinnerTimerRef = useRef<number | null>(null);
+  const clearSpinnerTimer = useCallback(() => {
+    if (spinnerTimerRef.current !== null) {
+      window.clearTimeout(spinnerTimerRef.current);
+      spinnerTimerRef.current = null;
+    }
+  }, []);
+  const showSpinnerNow = useCallback(() => {
+    clearSpinnerTimer();
+    setSpinner(true);
+  }, [clearSpinnerTimer]);
+  const hideSpinner = useCallback(() => {
+    clearSpinnerTimer();
+    setSpinner(false);
+  }, [clearSpinnerTimer]);
+  const scheduleSpinner = useCallback(() => {
+    if (spinnerTimerRef.current !== null) return;
+    spinnerTimerRef.current = window.setTimeout(() => {
+      spinnerTimerRef.current = null;
+      setSpinner(true);
+    }, SPINNER_DELAY_MS);
+  }, []);
+
   const pokeControls = useCallback(() => {
     setControlsVisible(true);
     if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
@@ -190,6 +217,7 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
     destroyHls();
     setError(null);
     setWaiting(true);
+    showSpinnerNow();
     setPlaying(false);
     setLevels([]);
     setManualLevel(-1);
@@ -200,11 +228,13 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
     if (!currentLine || !currentEpisode) {
       setError('未找到可播放的剧集，请返回重新选择');
       setWaiting(false);
+      hideSpinner();
       return;
     }
     if (!currentLine.playable || !isLikelyMediaUrl(currentEpisode.url)) {
       setError('该线路为网页分享地址，暂不支持直接播放，请切换其他直连线路');
       setWaiting(false);
+      hideSpinner();
       return;
     }
 
@@ -290,6 +320,7 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
         setError(message);
         setWaiting(false);
         setPlaying(false);
+        hideSpinner();
       });
       hls.on(Hls.Events.MEDIA_ATTACHED, () => {
         hls.loadSource(proxiedUrl);
@@ -301,6 +332,7 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
     } else {
       setError('当前系统环境不支持 HLS 播放');
       setWaiting(false);
+      hideSpinner();
     }
 
     return () => {
@@ -321,6 +353,10 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
       persistProgressRef.current?.();
       flushHistoryRef.current?.();
       if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+      if (spinnerTimerRef.current !== null) {
+        window.clearTimeout(spinnerTimerRef.current);
+        spinnerTimerRef.current = null;
+      }
       if (hlsRef.current) {
         try {
           hlsRef.current.destroy();
@@ -506,6 +542,7 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
     lastSaveRef.current = 0;
     setError(null);
     setWaiting(true);
+    showSpinnerNow();
     setRetryKey((k) => k + 1);
     pokeControls();
   }
@@ -533,6 +570,7 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
     setBufferedEnd(0);
     setError(null);
     setWaiting(true);
+    showSpinnerNow();
     setDrawerOpen(false);
     setMenu(null);
     setEpisodeIndex(index);
@@ -583,6 +621,7 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
     setCurrentTime(pendingSeekRef.current);
     setError(null);
     setWaiting(true);
+    showSpinnerNow();
     const nextEpisode = Math.min(episodeIndex, Math.max(0, target.episodes.length - 1));
     if (nextEpisode !== episodeIndex) setEpisodeIndex(nextEpisode);
     setLineIndex(index);
@@ -695,6 +734,7 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
     setError('视频加载失败，可能是资源失效或网络不稳定，请重试或切换线路');
     setWaiting(false);
     setPlaying(false);
+    hideSpinner();
   }
 
   /* ---------------- 进度条拖拽 ---------------- */
@@ -830,18 +870,30 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
           setWaiting(false);
           setError(null);
           setPlaying(true);
+          hideSpinner();
         }}
         onWaiting={() => {
-          if (!error) setWaiting(true);
+          if (error) return;
+          setWaiting(true);
+          scheduleSpinner();
         }}
-        onCanPlay={() => setWaiting(false)}
-        onSeeking={() => setWaiting(true)}
-        onSeeked={() => setWaiting(false)}
+        onCanPlay={() => {
+          setWaiting(false);
+          hideSpinner();
+        }}
+        onSeeking={() => {
+          setWaiting(true);
+          scheduleSpinner();
+        }}
+        onSeeked={() => {
+          setWaiting(false);
+          hideSpinner();
+        }}
         onEnded={handleEnded}
         onError={handleVideoError}
       />
 
-      {waiting && !error ? (
+      {spinner && !error ? (
         <div className="player-spinner">
           <Loader2 size={38} className="spin" />
           <span>正在缓冲…</span>
