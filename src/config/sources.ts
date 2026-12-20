@@ -16,6 +16,10 @@ export type SourceSeed = Omit<SourceConfig, 'enabled'>;
  * 演员 / 导演检索：MacCMS 的 wd 参数只有部分站点会同时检索 vod_actor / vod_director，
  * 实测「量子资源」「暴风资源」支持（`wd=刘亦菲` 直接返回演员命中项），其余站点仅检索片名。
  * 应用内搜索已对片名 / 演员 / 导演统一匹配，因此内置源同时保留这两个支持演员检索的站点。
+ *
+ * 2026-12-21 增补：从 TVBox 多仓配置（短剧.txt / fun.json，87 个站点）中筛出 3 个可直连的
+ * MacCMS 接口并纳入内置 —— 滴滴资源（28 个专区分类）、火速资源（6 个伦理分类）、
+ * 嘿嘿资源（65 个综合分类，走 Cloudflare 国内线路偶发重置，客户端已做瞬断重试）。
  */
 export const BUILTIN_SOURCES: SourceSeed[] = [
   {
@@ -81,6 +85,30 @@ export const BUILTIN_SOURCES: SourceSeed[] = [
     builtin: true,
     tag: '演员',
     color: '#a3e635',
+  },
+  {
+    id: 'didi',
+    name: '滴滴资源',
+    api: 'https://api.ddapi.cc/api.php/provide/vod/',
+    builtin: true,
+    tag: '专区',
+    color: '#fb7185',
+  },
+  {
+    id: 'huosu',
+    name: '火速资源',
+    api: 'https://api.huosuapi.cc/api.php/provide/vod/',
+    builtin: true,
+    tag: '伦理',
+    color: '#e879f9',
+  },
+  {
+    id: 'hehe',
+    name: '嘿嘿资源',
+    api: 'https://api.heiapi.cc/api.php/provide/vod/',
+    builtin: true,
+    tag: '综合',
+    color: '#60a5fa',
   },
 ];
 
@@ -228,6 +256,72 @@ export const SECTIONS: Record<SectionKey, SectionDef> = {
       '西方伦理',
       '欧美伦理',
       '亚洲伦理',
+      // 专区 / 传媒类采集站分类（滴滴资源、火速资源、嘿嘿资源等）
+      '国产专区',
+      '国产视频',
+      '国产自拍',
+      '国产偷拍',
+      '国产探花',
+      '国产主播',
+      '国产户外',
+      '黑料吃瓜',
+      '主播视讯',
+      '网黄自制',
+      '短视频',
+      '日本AV',
+      '欧美AV',
+      '欧美性爱',
+      '日本无码',
+      '日本有码',
+      '中文字幕',
+      '中字无码',
+      '中字有码',
+      '传媒厂商',
+      '麻豆传媒',
+      '91制片厂',
+      '蜜桃传媒',
+      '蜜桃影像传媒',
+      '果冻传媒',
+      '天美传媒',
+      '精东影业',
+      '星空传媒',
+      '星空无限传媒',
+      '皇家华人',
+      '起点传媒',
+      '渡边传媒',
+      '葫芦影业',
+      '红斯灯影像',
+      'SA传媒',
+      '水果派解说',
+      '糖心Vlog',
+      '性视界',
+      '其他传媒',
+      '扣扣传媒',
+      '爱豆传媒',
+      '乌托邦传媒',
+      '爱神传媒',
+      '香蕉传媒',
+      '大象传媒',
+      '特殊嗜好',
+      'SM调教',
+      '绿帽换妻',
+      '乱伦系列',
+      '男同系列',
+      '女同系列',
+      '成人动漫',
+      '美女写真',
+      '黑料事件',
+      '台北娜娜',
+      '玩偶姐姐',
+      '饼干姐姐',
+      '黑椒盖饭',
+      '冉冉学姐',
+      '小水水',
+      '柚子猫',
+      '捅主任',
+      '鸡教练',
+      '刘玥',
+      '米菲兔',
     ],
     fallback: [{ id: '34', name: '伦理片' }],
   },
@@ -271,5 +365,11 @@ export function resolveSectionCategories(section: SectionKey, classes: ClassItem
     }
   }
   if (matched.length > 0) return matched;
+  // 非标准分类体系的采集源（如专区类站点，分类 ID 从 20 起）：若标准 fallback ID
+  // 在该源中不存在，则直接展示该源的真实分类，避免整个频道空白。
+  if (classes.length > 0 && !def.fallback.some((fb) => classes.some((cls) => cls.id === fb.id))) {
+    const real = classes.filter((cls) => cls && cls.name && !/教程|公告|合作/.test(cls.name));
+    if (real.length > 0) return real;
+  }
   return def.fallback;
 }
