@@ -86,7 +86,7 @@ export function TitleBar({ query, canBack, canForward, onBack, onForward, onHome
           ref={inputRef}
           value={value}
           onChange={(event) => setValue(event.target.value)}
-          placeholder="搜索电影、剧集、综艺、动漫…"
+          placeholder="搜索片名、演员、导演…"
           spellCheck={false}
           autoComplete="off"
           aria-label="全局搜索"

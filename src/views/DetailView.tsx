@@ -15,11 +15,13 @@ interface DetailViewProps {
   onBack: () => void;
   onPlay: (session: PlaybackSession) => void;
   onOpenDetail: (item: VideoItem) => void;
+  onSearch: (keyword: string) => void;
 }
 
 const EPISODE_PREVIEW_COUNT = 60;
+const PEOPLE_PREVIEW_COUNT = 10;
 
-export function DetailView({ sourceId, vodId, preview, onBack, onPlay, onOpenDetail }: DetailViewProps) {
+export function DetailView({ sourceId, vodId, preview, onBack, onPlay, onOpenDetail, onSearch }: DetailViewProps) {
   const { sources, activeSource, history, isFavorite, toggleFavorite, settings, toast, proxyUrl } = useApp();
   const source = useMemo(() => sources.find((s) => s.id === sourceId), [sources, sourceId]);
   const sourceApi = source?.api || '';
@@ -34,6 +36,7 @@ export function DetailView({ sourceId, vodId, preview, onBack, onPlay, onOpenDet
   const [lineIndex, setLineIndex] = useState(0);
   const [descExpanded, setDescExpanded] = useState(false);
   const [showAllEps, setShowAllEps] = useState(false);
+  const [showAllPeople, setShowAllPeople] = useState(false);
   const [related, setRelated] = useState<VideoItem[]>([]);
   const [reloadTick, setReloadTick] = useState(0);
 
@@ -53,6 +56,7 @@ export function DetailView({ sourceId, vodId, preview, onBack, onPlay, onOpenDet
     setRelated([]);
     setDescExpanded(false);
     setShowAllEps(false);
+    setShowAllPeople(false);
     setLineIndex(0);
     setDetail(previewMatches && preview ? preview : null);
 
@@ -230,9 +234,9 @@ export function DetailView({ sourceId, vodId, preview, onBack, onPlay, onOpenDet
     );
   }
 
-  const facts: Array<{ label: string; value: string }> = [];
-  if (detail.director) facts.push({ label: '导演', value: detail.director });
-  if (detail.actor) facts.push({ label: '主演', value: detail.actor });
+  const facts: Array<{ label: string; value: string; people?: boolean }> = [];
+  if (detail.director) facts.push({ label: '导演', value: detail.director, people: true });
+  if (detail.actor) facts.push({ label: '主演', value: detail.actor, people: true });
   facts.push({ label: '类型', value: detail.classText || detail.typeName || '影视' });
   if (detail.area) facts.push({ label: '地区', value: detail.area });
   if (detail.lang) facts.push({ label: '语言', value: detail.lang });
@@ -286,7 +290,41 @@ export function DetailView({ sourceId, vodId, preview, onBack, onPlay, onOpenDet
               {facts.map((fact) => (
                 <div className="detail-fact" key={fact.label}>
                   <span>{fact.label}</span>
-                  <p title={fact.value}>{fact.value}</p>
+                  {fact.people ? (
+                    (() => {
+                      const people = fact.value
+                        .split(/[,，、/|]+/)
+                        .map((person) => person.trim())
+                        .filter(Boolean);
+                      const visiblePeople = showAllPeople ? people : people.slice(0, PEOPLE_PREVIEW_COUNT);
+                      return (
+                        <div className="detail-fact-people" title={fact.value}>
+                          {visiblePeople.map((person, idx) => (
+                            <button
+                              key={`${person}-${idx}`}
+                              type="button"
+                              className="detail-person"
+                              title={`搜索「${person}」的相关作品`}
+                              onClick={() => onSearch(person)}
+                            >
+                              {person}
+                            </button>
+                          ))}
+                          {people.length > PEOPLE_PREVIEW_COUNT ? (
+                            <button
+                              type="button"
+                              className="detail-person-more"
+                              onClick={() => setShowAllPeople((v) => !v)}
+                            >
+                              {showAllPeople ? '收起' : `展开全部 ${people.length} 人`}
+                            </button>
+                          ) : null}
+                        </div>
+                      );
+                    })()
+                  ) : (
+                    <p title={fact.value}>{fact.value}</p>
+                  )}
                 </div>
               ))}
             </div>

@@ -259,15 +259,50 @@ export async function fetchDetail(source: SourceConfig, vodId: string): Promise<
   return normalizeItem(list[0], source.id);
 }
 
+export type MatchKind = 'name' | 'actor' | 'director';
+
+/** 搜索关键词归一化：去首尾空白、忽略大小写与空白字符，便于匹配「张若昀 / 白客」这类写法 */
+export function normalizeKeyword(value: string): string {
+  return String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '');
+}
+
 /**
- * 部分采集接口的搜索参数不可用（会返回全站最新列表）。
- * 这里对返回结果按片名做二次过滤，保证聚合搜索结果的相关性。
+ * 判断影片与关键词的匹配方式：片名 > 演员 > 导演。
+ * 采集接口的 wd 参数在部分资源站只检索片名，支持演员 / 导演检索的站点
+ * （如量子资源、暴风资源）会直接在服务端返回演员命中项，这里统一做识别。
+ */
+export function matchKind(item: Pick<VideoItem, 'name' | 'actor' | 'director'>, keyword: string): MatchKind | null {
+  const kw = normalizeKeyword(keyword);
+  if (!kw) return null;
+  if (normalizeKeyword(item.name).includes(kw)) return 'name';
+  if (normalizeKeyword(item.actor).includes(kw)) return 'actor';
+  if (normalizeKeyword(item.director).includes(kw)) return 'director';
+  return null;
+}
+
+/** 从演员 / 导演字段中取出与关键词命中的那个名字，用于结果卡片展示 */
+export function matchedPerson(field: string, keyword: string): string {
+  const kw = normalizeKeyword(keyword);
+  if (!kw) return '';
+  const names = String(field || '')
+    .split(/[,，、/|]+/)
+    .map((n) => n.trim())
+    .filter(Boolean);
+  return names.find((n) => normalizeKeyword(n).includes(kw)) || '';
+}
+
+/**
+ * 聚合搜索单个数据源：服务端 wd 检索 + 客户端二次过滤。
+ * 过滤条件为 片名 / 演员 / 导演 任一包含关键词，避免把服务端返回的演员命中项误删。
  */
 export async function searchSource(source: SourceConfig, keyword: string): Promise<VideoItem[]> {
-  const kw = keyword.trim().toLowerCase();
-  if (!kw) return [];
+  const kw = keyword.trim();
+  if (!normalizeKeyword(kw)) return [];
   const result = await fetchPage(source, { keyword: kw, page: 1 });
-  return result.items.filter((item) => item.name.toLowerCase().includes(kw));
+  return result.items.filter((item) => matchKind(item, kw) !== null);
 }
 
 export interface CategoryResult {

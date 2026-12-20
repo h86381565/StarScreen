@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, History, RefreshCw, SearchX, Trash2, WifiOff } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { searchSource } from '../services/api';
+import { matchKind, matchedPerson, searchSource } from '../services/api';
 import type { VideoItem } from '../types';
 import { EmptyState } from '../components/EmptyState';
 import { GridSkeleton } from '../components/Skeletons';
@@ -13,7 +13,7 @@ interface SearchViewProps {
   onSearch: (keyword: string) => void;
 }
 
-const HOT_KEYWORDS = ['庆余年', '三体', '流浪地球', '甄嬛传', '狂飙', '长相思'];
+const HOT_KEYWORDS = ['庆余年', '三体', '流浪地球', '刘亦菲', '沈腾', '张艺谋'];
 
 export function SearchView({ query, onOpenDetail, onSearch }: SearchViewProps) {
   const { sources, activeSource, settings, addSearchHistory, clearSearchHistory } = useApp();
@@ -81,6 +81,28 @@ export function SearchView({ query, onOpenDetail, onSearch }: SearchViewProps) {
   const visibleItems = filter === 'all' ? merged : bySource[filter] || [];
   const errorKeys = Object.keys(errors);
   const allFailed = !loading && enabledSources.length > 0 && errorKeys.length === enabledSources.length;
+  const personMatchCount = useMemo(
+    () =>
+      merged.filter((item) => {
+        const kind = matchKind(item, query);
+        return kind === 'actor' || kind === 'director';
+      }).length,
+    [merged, query]
+  );
+
+  /** 演员 / 导演命中时在卡片上标注命中原因，片名命中不额外标注 */
+  const matchLabelFor = (item: VideoItem): string | undefined => {
+    const kind = matchKind(item, query);
+    if (kind === 'actor') {
+      const who = matchedPerson(item.actor, query);
+      return who ? `主演 · ${who}` : '演员匹配';
+    }
+    if (kind === 'director') {
+      const who = matchedPerson(item.director, query);
+      return who ? `导演 · ${who}` : '导演匹配';
+    }
+    return undefined;
+  };
 
   const retry = () => setReloadTick((t) => t + 1);
 
@@ -120,7 +142,7 @@ export function SearchView({ query, onOpenDetail, onSearch }: SearchViewProps) {
           <EmptyState
             icon={SearchX}
             title={`没有找到与「${query}」相关的影片`}
-            description="换个关键词试试，或者看看这些热门搜索。"
+            description="换个关键词试试，支持片名、演员、导演（如「刘亦菲」「张艺谋」），或看看这些热门搜索。"
             action={keywordChips}
           />
         );
@@ -137,6 +159,7 @@ export function SearchView({ query, onOpenDetail, onSearch }: SearchViewProps) {
                 showSource
                 sourceName={source?.name}
                 sourceColor={source?.color}
+                matchLabel={matchLabelFor(item)}
               />
             );
           })}
@@ -184,6 +207,7 @@ export function SearchView({ query, onOpenDetail, onSearch }: SearchViewProps) {
             showSource
             sourceName={source?.name}
             sourceColor={source?.color}
+            matchLabel={matchLabelFor(item)}
           />
         ))}
       </div>
@@ -202,8 +226,10 @@ export function SearchView({ query, onOpenDetail, onSearch }: SearchViewProps) {
           </h1>
           <p>
             {loading
-              ? `正在聚合搜索 ${enabledSources.length} 个数据源…`
-              : `已聚合 ${enabledSources.length} 个数据源，共找到 ${merged.length} 部相关影片`}
+              ? `正在聚合搜索 ${enabledSources.length} 个数据源（支持片名 / 演员 / 导演）…`
+              : `已聚合 ${enabledSources.length} 个数据源，共找到 ${merged.length} 部相关影片${
+                  personMatchCount > 0 ? `，其中 ${personMatchCount} 部为演员 / 导演命中` : ''
+                }`}
           </p>
         </div>
       </div>

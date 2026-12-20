@@ -11,6 +11,8 @@ interface PosterCardProps {
   progress?: number;
   subtitle?: string;
   compact?: boolean;
+  /** 搜索命中标记，例如「主演 · 刘亦菲」 */
+  matchLabel?: string;
 }
 
 export function PosterCard({
@@ -22,6 +24,7 @@ export function PosterCard({
   progress,
   subtitle,
   compact = false,
+  matchLabel,
 }: PosterCardProps) {
   const meta = subtitle || [item.typeName, item.year].filter(Boolean).join(' · ') || item.remarks || '影视';
   const progressPct = progress !== undefined && progress > 0 ? Math.min(100, Math.max(2, progress * 100)) : 0;
@@ -63,6 +66,7 @@ export function PosterCard({
       </div>
       <div className="poster-name">{item.name}</div>
       <div className="poster-meta">{meta}</div>
+      {matchLabel ? <span className="poster-match">{matchLabel}</span> : null}
     </button>
   );
 }

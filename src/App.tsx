@@ -212,6 +212,7 @@ function AppShell() {
             onBack={handleDetailBack}
             onPlay={(session) => setPlayback(session)}
             onOpenDetail={openDetail}
+            onSearch={handleSearch}
           />
         );
       case 'favorites':

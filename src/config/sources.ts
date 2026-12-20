@@ -10,8 +10,12 @@ export type SourceSeed = Omit<SourceConfig, 'enabled'>;
  *   1. 列表接口延迟（3 次中位数）≤ 700ms；
  *   2. 支持 wd 关键词搜索；
  *   3. 首条 m3u8 可拉流，且视频 CDN 分片吞吐（多影片采样中位数）≥ 0.08 MB/s。
- * 顺序按实测分片吞吐由高到低排列（非凡 ≈ 虎牙 > 量子 > 速博 > 360 > 豪华 ≈ 金鹰）；
+ * 顺序按实测分片吞吐由高到低排列（非凡 ≈ 虎牙 > 暴风 ≈ 量子 > 速博 > 360 > 豪华 ≈ 金鹰）；
  * 光速资源（gs.gszyi.com 持续 0.03 MB/s）等慢速 / 不可直连站点未纳入内置。
+ *
+ * 演员 / 导演检索：MacCMS 的 wd 参数只有部分站点会同时检索 vod_actor / vod_director，
+ * 实测「量子资源」「暴风资源」支持（`wd=刘亦菲` 直接返回演员命中项），其余站点仅检索片名。
+ * 应用内搜索已对片名 / 演员 / 导演统一匹配，因此内置源同时保留这两个支持演员检索的站点。
  */
 export const BUILTIN_SOURCES: SourceSeed[] = [
   {
@@ -69,6 +73,14 @@ export const BUILTIN_SOURCES: SourceSeed[] = [
     builtin: true,
     tag: '点播',
     color: '#f97316',
+  },
+  {
+    id: 'baofeng',
+    name: '暴风资源',
+    api: 'https://apibfzy.com/api.php/provide/vod/',
+    builtin: true,
+    tag: '演员',
+    color: '#a3e635',
   },
 ];
 
