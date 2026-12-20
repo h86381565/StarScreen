@@ -115,6 +115,9 @@ export function SettingsView() {
     const started = performance.now();
     try {
       const classes = await fetchClasses(source, true);
+      if (classes.length === 0) {
+        throw new Error('未返回任何分类，这不是有效的 MacCMS 采集接口（TVBox 配置地址 / XML 接口 / 爬虫脚本均无法直连），或该接口已失效');
+      }
       const ms = Math.round(performance.now() - started);
       setTestResults((prev) => ({
         ...prev,

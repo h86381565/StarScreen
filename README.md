@@ -99,10 +99,10 @@
 
 ## 📥 下载安装
 
-前往 [**Releases · v1.3.6**](https://github.com/h86381565/StarScreen/releases/tag/v1.3.6) 下载 Windows 安装包：
+前往 [**Releases · v1.3.7**](https://github.com/h86381565/StarScreen/releases/tag/v1.3.7) 下载 Windows 安装包：
 
 ```text
-StarScreen-1.3.6-Setup-x64.exe   （Windows 10 / 11 x64）
+StarScreen-1.3.7-Setup-x64.exe   （Windows 10 / 11 x64）
 ```
 
 双击运行安装向导，可自选安装目录，自动创建桌面与开始菜单快捷方式「星幕 StarScreen」。
@@ -260,6 +260,11 @@ export const BUILTIN_SOURCES: SourceSeed[] = [
 
 可直接播放的地址类型：`*.m3u8`、`*.mp4`、`*.flv`；其余（如网页分享页）会标记为「网页」线路并默认跳过。
 
+> **不支持直接添加的地址类型**
+> - **TVBox / 影视仓「多仓配置」**（如 `fun.json`：含 `sites / lives / doh / rules / spider` 的聚合 JSON）——它本身不是采集接口，测速会提示「未返回任何分类」，需从其中 `sites[]` 里挑出 `type: 1` 且以 `http(s)://` 开头、以 `/provide/vod/` 结尾的 MacCMS 地址单独添加；
+> - **XML 采集接口**（返回 `<rss><list>…` 的 `api/xml.php`）——应用仅解析 MacCMS JSON；
+> - **TVBox 爬虫脚本**（`csp_xxx`、`.py`、`.js`、`gm.jar` 等）——需要 TVBox 内置的爬虫引擎与 Python/JS 运行环境，不是可直接请求的 HTTP 接口。
+
 ---
 
 ## 🧭 快捷键一览
@@ -307,6 +312,9 @@ A：星幕默认开启「过滤解说 / 速看版本」：片名、分类或备�
 
 **Q：支持 4K 吗？有没有 4K 采集接口？**
 A：实测（Electron 播放器起播读取 `videoWidth × videoHeight`）目前公开可连的免费 MacCMS 采集接口里**没有真 4K 点播源**：「巨量4K专区 / 最大 / 鸭鸭 / 牛牛 / 百度」等的 4K 专区实际都是 1080p（1920×1080、2542×1080 等），内置 8 个综合源最高也是 1080p。真 4K 免费来源只有 4K 直播频道（IPTV m3u8）与磁力下载站（电影港 4K 高清区），均非在线点播接口。完整实测表与可用地址见 [`docs/4k-sources.md`](docs/4k-sources.md)。
+
+**Q：为什么手动添加某个接口（例如 TVBox 的 fun.json）后测速提示「未返回任何分类」或连接被重置？**
+A：先确认地址是不是**单条 MacCMS V10 JSON 采集接口**。TVBox / 影视仓 的 `fun.json` 之类是多仓聚合配置，本身不含 `class[] / list[]`，无法直接作为接口使用；其中的源又分三类：`type: 1` 的 MacCMS JSON 接口、`type: 0` 的 XML（rss）接口、`type: 3` 的爬虫脚本（`csp_*` / `.py` / `.js`）。本应用只支持第一类。实测某份多仓配置（87 个站点）中可直接请求的 39 个 http 接口里仅 3 个仍可连通，其余多为连接被重置 / 超时 / 已停服或返回 XML，且这类配置自带的更新日期往往已过时。添加前可先在浏览器打开 `接口地址?ac=list`，能返回含 `class` 数组的 JSON 才算可用。
 
 **Q：搜索某些数据源没有结果？**
 A：部分采集站已关闭 `wd` 关键词搜索（返回全站列表），或仅检索片名。星幕已内置客户端二次过滤：仍会拉取列表并按 片名 / 演员 / 导演 匹配，因此搜索演员时只有支持演员检索的源会返回结果，片名搜索不受影响。

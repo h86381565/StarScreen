@@ -1,7 +1,7 @@
 {
   "name": "starscreen",
   "productName": "StarScreen",
-  "version": "1.3.6",
+  "version": "1.3.7",
   "description": "星幕 StarScreen — 内置影视采集 API 的桌面端沉浸式影视播放器",
   "main": "electron/main.cjs",
   "author": "RadiantMeteor (https://github.com/h86381565)",
