@@ -20,7 +20,7 @@ interface DetailViewProps {
 const EPISODE_PREVIEW_COUNT = 60;
 
 export function DetailView({ sourceId, vodId, preview, onBack, onPlay, onOpenDetail }: DetailViewProps) {
-  const { sources, activeSource, history, isFavorite, toggleFavorite, settings, toast } = useApp();
+  const { sources, activeSource, history, isFavorite, toggleFavorite, settings, toast, proxyUrl } = useApp();
   const source = useMemo(() => sources.find((s) => s.id === sourceId), [sources, sourceId]);
   const sourceApi = source?.api || '';
   const sourceName = source ? source.name : '未知数据源';
@@ -94,6 +94,27 @@ export function DetailView({ sourceId, vodId, preview, onBack, onPlay, onOpenDet
   const safeLineIndex = detail && detail.lines[lineIndex] ? lineIndex : 0;
   const activeLine = detail?.lines[safeLineIndex];
   const favorite = detail ? isFavorite(detail.sourceId, detail.id) : false;
+
+  /* 起播预热：详情页停留时就用本地代理拉一次首集 m3u8，
+     提前完成 DNS / TLS 握手并写入播放列表短缓存，点击播放后首帧更快。 */
+  const warmTarget = useMemo(() => {
+    if (!detail || !settings.proxyEnabled) return '';
+    const line = detail.lines[safeLineIndex];
+    const ep = line && line.playable ? line.episodes[0] : undefined;
+    return ep ? ep.url : '';
+  }, [detail, safeLineIndex, settings.proxyEnabled]);
+
+  useEffect(() => {
+    if (!warmTarget) return;
+    const url = proxyUrl(warmTarget, '');
+    if (url === warmTarget) return;
+    const ctrl = new AbortController();
+    fetch(url, { signal: ctrl.signal })
+      .then((res) => res.arrayBuffer())
+      .catch(() => undefined);
+    return () => ctrl.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [warmTarget, proxyUrl]);
 
   const resumeAvailable = Boolean(
     hist &&

@@ -251,8 +251,22 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
-        backBufferLength: 60,
-        maxBufferLength: 30,
+        // 慢速 / 波动网络下的缓冲与 ABR 调优：提前多缓冲几个分片，降档更果断、升档更保守
+        maxBufferLength: 60,
+        maxMaxBufferLength: 180,
+        maxBufferSize: 200 * 1024 * 1024,
+        maxBufferHole: 0.5,
+        backBufferLength: 30,
+        startFragPrefetch: true,
+        maxStarvationDelay: 6,
+        maxLoadingDelay: 6,
+        abrBandWidthUpFactor: 0.5,
+        fragLoadingTimeOut: 30_000,
+        fragLoadingMaxRetry: 8,
+        fragLoadingRetryDelay: 500,
+        manifestLoadingTimeOut: 15_000,
+        manifestLoadingMaxRetry: 3,
+        levelLoadingTimeOut: 15_000,
       });
       hlsRef.current = hls;
       hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {

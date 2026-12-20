@@ -1,7 +1,7 @@
 {
   "name": "starscreen",
   "productName": "StarScreen",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "星幕 StarScreen — 内置影视采集 API 的桌面端沉浸式影视播放器",
   "main": "electron/main.cjs",
   "author": "RadiantMeteor (https://github.com/h86381565)",
@@ -21,7 +21,9 @@
     "preview": "vite preview",
     "pack": "npm run build && electron-builder --dir",
     "dist": "npm run build && electron-builder --win",
-    "dist:portable": "npm run build && electron-builder --win portable"
+    "dist:portable": "npm run build && electron-builder --win portable",
+    "probe:sources": "node scripts/probe_sources.mjs",
+    "verify:sources": "node scripts/verify_sources.mjs"
   },
   "dependencies": {
     "hls.js": "^1.7.5",

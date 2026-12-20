@@ -11,6 +11,18 @@ const DEFAULT_TIMEOUT = 15000;
 const MAX_BYTES = 30 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 
+/** 复用连接：首页/搜索/详情会连续访问同一采集接口，省去重复的 TCP + TLS 握手 */
+const httpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 60000, maxSockets: 16, maxFreeSockets: 8, scheduling: 'lifo', timeout: 60000 });
+const httpsAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 60000,
+  maxSockets: 16,
+  maxFreeSockets: 8,
+  scheduling: 'lifo',
+  maxCachedSessions: 100,
+  timeout: 60000,
+});
+
 function normalizeCharset(label) {
   const c = String(label || '').trim().toLowerCase().replace(/["']/g, '');
   if (!c) return '';
@@ -81,6 +93,7 @@ function fetchText(url, options = {}) {
         parsed,
         {
           method: 'GET',
+          agent: parsed.protocol === 'https:' ? httpsAgent : httpAgent,
           headers: {
             'User-Agent': UA,
             Accept: 'application/json, text/plain, */*',

@@ -5,6 +5,13 @@ export type SourceSeed = Omit<SourceConfig, 'enabled'>;
 /**
  * 内置 MacCMS V10 采集接口。接口仅提供影片元数据与播放地址索引，
  * 视频流由本地媒体代理转发播放；如遇失效可在「设置 → 数据源」中停用或添加自定义源。
+ *
+ * 2026-12 实测筛选标准（`npm run probe:sources` / `npm run verify:sources`）：
+ *   1. 列表接口延迟（3 次中位数）≤ 700ms；
+ *   2. 支持 wd 关键词搜索；
+ *   3. 首条 m3u8 可拉流，且视频 CDN 分片吞吐（多影片采样中位数）≥ 0.08 MB/s。
+ * 顺序按实测分片吞吐由高到低排列（非凡 ≈ 虎牙 > 量子 > 速博 > 360 > 豪华 ≈ 金鹰）；
+ * 光速资源（gs.gszyi.com 持续 0.03 MB/s）等慢速 / 不可直连站点未纳入内置。
  */
 export const BUILTIN_SOURCES: SourceSeed[] = [
   {
@@ -16,20 +23,52 @@ export const BUILTIN_SOURCES: SourceSeed[] = [
     color: '#ff7a45',
   },
   {
-    id: 'wujin',
-    name: '无尽资源',
-    api: 'https://api.wujinapi.com/api.php/provide/vod/',
+    id: 'huya',
+    name: '虎牙资源',
+    api: 'https://www.huyaapi.com/api.php/provide/vod/',
     builtin: true,
-    tag: '蓝光',
+    tag: '低延迟',
+    color: '#ffb454',
+  },
+  {
+    id: 'lzzy',
+    name: '量子资源',
+    api: 'https://lzzyapi.com/api.php/provide/vod/',
+    builtin: true,
+    tag: '片库',
     color: '#35c2ff',
   },
   {
-    id: 'zuid',
-    name: '最大资源',
-    api: 'https://api.zuidapi.com/api.php/provide/vod/',
+    id: 'subo',
+    name: '速博资源',
+    api: 'https://subocj.com/api.php/provide/vod/',
     builtin: true,
-    tag: '超清',
-    color: '#9d8cff',
+    tag: '极速',
+    color: '#3ddc97',
+  },
+  {
+    id: 'zy360',
+    name: '360资源',
+    api: 'https://360zyzz.com/api.php/provide/vod/',
+    builtin: true,
+    tag: '高清',
+    color: '#5aa9ff',
+  },
+  {
+    id: 'hhzy',
+    name: '豪华资源',
+    api: 'https://hhzyapi.com/api.php/provide/vod/',
+    builtin: true,
+    tag: '蓝光',
+    color: '#c084fc',
+  },
+  {
+    id: 'jinying',
+    name: '金鹰资源',
+    api: 'https://jyzyapi.com/provide/vod/',
+    builtin: true,
+    tag: '点播',
+    color: '#f97316',
   },
 ];
 
@@ -56,12 +95,18 @@ export const SECTIONS: Record<SectionKey, SectionDef> = {
       '爱情片',
       '科幻片',
       '恐怖片',
+      '惊悚片',
       '剧情片',
       '战争片',
       '动画片',
       '悬疑片',
       '犯罪片',
       '奇幻片',
+      '灾难片',
+      '古装片',
+      '历史片',
+      '家庭篇',
+      '西部片',
       '邵氏电影',
       'Netflix电影',
     ],
@@ -80,7 +125,25 @@ export const SECTIONS: Record<SectionKey, SectionDef> = {
     label: '剧集',
     title: '剧集频道',
     subtitle: '热播国剧、海外剧集与高分短剧一网打尽',
-    aliases: ['国产剧', '香港剧', '台湾剧', '美国剧', '韩国剧', '日本剧', '海外剧', '泰国剧', '短剧', 'Netflix自制剧'],
+    aliases: [
+      '国产剧',
+      '大陆剧',
+      '内地剧',
+      '香港剧',
+      '港澳剧',
+      '台湾剧',
+      '美国剧',
+      '欧美剧',
+      '韩国剧',
+      '韩剧',
+      '日本剧',
+      '日剧',
+      '海外剧',
+      '泰国剧',
+      '马泰剧',
+      '短剧',
+      'Netflix自制剧',
+    ],
     fallback: [
       { id: '13', name: '国产剧' },
       { id: '14', name: '香港剧' },
@@ -110,7 +173,21 @@ export const SECTIONS: Record<SectionKey, SectionDef> = {
     label: '动漫',
     title: '动漫频道',
     subtitle: '国漫、日番与欧美动画持续更新',
-    aliases: ['国产动漫', '日韩动漫', '欧美动漫', '港台动漫', '海外动漫', '动画片', '有声动漫', '漫剧'],
+    aliases: [
+      '国产动漫',
+      '中国动漫',
+      '日韩动漫',
+      '日本动漫',
+      '欧美动漫',
+      '港台动漫',
+      '海外动漫',
+      '动画片',
+      '动画电影',
+      '动漫电影',
+      '有声动漫',
+      '漫剧',
+      'AI漫剧',
+    ],
     fallback: [
       { id: '29', name: '国产动漫' },
       { id: '30', name: '日韩动漫' },
@@ -130,7 +207,7 @@ export const SECTIONS: Record<SectionKey, SectionDef> = {
     label: '短剧',
     title: '短剧频道',
     subtitle: '高能反转、一刷到底的精品短剧',
-    aliases: ['短剧', '反转爽剧', '脑洞悬疑', '年代穿越', '古装仙侠', '现代都市', '女频恋爱'],
+    aliases: ['短剧', '爽文短剧', 'ai短剧', '反转爽剧', '脑洞悬疑', '年代穿越', '穿越年代', '古装仙侠', '现代都市', '女频恋爱', '言情总裁', '重生民国', '成长逆袭'],
     fallback: [{ id: '41', name: '短剧' }],
   },
 };
