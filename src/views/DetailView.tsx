@@ -1,0 +1,405 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, ArrowLeft, Heart, Play, RefreshCw, Star, WifiOff } from 'lucide-react';
+import { useApp } from '../context/AppContext';
+import { fetchDetail, fetchRelated, getDefaultLineIndex } from '../services/api';
+import type { PlaybackSession, VideoItem } from '../types';
+import { formatTime } from '../utils/format';
+import { EmptyState } from '../components/EmptyState';
+import { PosterImage } from '../components/PosterImage';
+import { SectionRow } from '../components/SectionRow';
+
+interface DetailViewProps {
+  sourceId: string;
+  vodId: string;
+  preview?: VideoItem;
+  onBack: () => void;
+  onPlay: (session: PlaybackSession) => void;
+  onOpenDetail: (item: VideoItem) => void;
+}
+
+const EPISODE_PREVIEW_COUNT = 60;
+
+export function DetailView({ sourceId, vodId, preview, onBack, onPlay, onOpenDetail }: DetailViewProps) {
+  const { sources, activeSource, history, isFavorite, toggleFavorite, settings, toast } = useApp();
+  const source = useMemo(() => sources.find((s) => s.id === sourceId), [sources, sourceId]);
+  const sourceApi = source?.api || '';
+  const sourceName = source ? source.name : '未知数据源';
+  const sourceColor = source?.color || '#ff7a45';
+
+  const [detail, setDetail] = useState<VideoItem | null>(
+    preview && preview.id === vodId && preview.sourceId === sourceId ? preview : null
+  );
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [lineIndex, setLineIndex] = useState(0);
+  const [descExpanded, setDescExpanded] = useState(false);
+  const [showAllEps, setShowAllEps] = useState(false);
+  const [related, setRelated] = useState<VideoItem[]>([]);
+  const [reloadTick, setReloadTick] = useState(0);
+
+  const hist = useMemo(
+    () => history.find((h) => h.sourceId === sourceId && h.vodId === vodId),
+    [history, sourceId, vodId]
+  );
+  const histRef = useRef(hist);
+  histRef.current = hist;
+
+  const previewMatches = Boolean(preview && preview.id === vodId && preview.sourceId === sourceId);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError('');
+    setRelated([]);
+    setDescExpanded(false);
+    setShowAllEps(false);
+    setLineIndex(0);
+    setDetail(previewMatches && preview ? preview : null);
+
+    if (!source) {
+      setError('该影片所属的数据源已被删除或停用');
+      setLoading(false);
+      return;
+    }
+
+    (async () => {
+      try {
+        const item = await fetchDetail(source, vodId);
+        if (cancelled) return;
+        setDetail(item);
+        const h = histRef.current;
+        const histLine = h ? item.lines[h.lineIndex] : undefined;
+        const useHistLine = Boolean(h && histLine && histLine.playable);
+        setLineIndex(useHistLine && h ? h.lineIndex : getDefaultLineIndex(item.lines));
+        if (h && h.episodeIndex >= EPISODE_PREVIEW_COUNT) setShowAllEps(true);
+        setLoading(false);
+        fetchRelated(source, item.typeId, item.id)
+          .then((list) => {
+            if (!cancelled) setRelated(list);
+          })
+          .catch(() => undefined);
+      } catch (err) {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : '详情加载失败');
+        setLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sourceId, vodId, sourceApi, reloadTick]);
+
+  const safeLineIndex = detail && detail.lines[lineIndex] ? lineIndex : 0;
+  const activeLine = detail?.lines[safeLineIndex];
+  const favorite = detail ? isFavorite(detail.sourceId, detail.id) : false;
+
+  const resumeAvailable = Boolean(
+    hist &&
+      hist.progress > 5 &&
+      !hist.completed &&
+      detail &&
+      detail.lines[hist.lineIndex]?.playable &&
+      detail.lines[hist.lineIndex]?.episodes[hist.episodeIndex]
+  );
+
+  let playLabel = '立即播放';
+  if (resumeAvailable && hist) playLabel = `继续观看 · ${hist.episodeName} ${formatTime(hist.progress)}`;
+  else if (hist && hist.completed) playLabel = '重新播放';
+
+  const handleMainPlay = () => {
+    if (!detail) return;
+    if (detail.lines.length === 0) {
+      toast('该影片暂无可用播放地址', 'warning');
+      return;
+    }
+    if (resumeAvailable && hist) {
+      onPlay({
+        item: detail,
+        lineIndex: hist.lineIndex,
+        episodeIndex: hist.episodeIndex,
+        startTime: settings.rememberProgress ? hist.progress : undefined,
+      });
+      return;
+    }
+    const current = detail.lines[safeLineIndex];
+    if (current && current.playable) {
+      onPlay({ item: detail, lineIndex: safeLineIndex, episodeIndex: 0 });
+      return;
+    }
+    const playableIndex = detail.lines.findIndex((line) => line.playable);
+    if (playableIndex >= 0) {
+      onPlay({ item: detail, lineIndex: playableIndex, episodeIndex: 0 });
+      return;
+    }
+    toast('该影片暂无可直接播放的线路，请尝试切换其他数据源', 'warning');
+  };
+
+  const handleEpisodeClick = (index: number) => {
+    if (!detail) return;
+    const line = detail.lines[safeLineIndex];
+    if (!line || !line.playable) {
+      toast('该线路为网页分享地址，请切换带「直连」标记的线路', 'warning');
+      return;
+    }
+    const resume =
+      hist &&
+      hist.lineIndex === safeLineIndex &&
+      hist.episodeIndex === index &&
+      settings.rememberProgress &&
+      !hist.completed &&
+      hist.progress > 5
+        ? hist.progress
+        : undefined;
+    onPlay({ item: detail, lineIndex: safeLineIndex, episodeIndex: index, startTime: resume });
+  };
+
+  const backButton = (
+    <button type="button" className="detail-back" onClick={onBack}>
+      <ArrowLeft size={16} />
+      返回
+    </button>
+  );
+
+  if (loading && !detail) {
+    return (
+      <div className="view detail-view">
+        <div className="detail-backdrop">
+          {preview?.pic ? <PosterImage src={preview.pic} alt="" /> : null}
+          <div className="detail-backdrop-fade" />
+        </div>
+        <div className="detail-wrap">
+          {backButton}
+          <div className="detail-hero">
+            <div className="skeleton detail-poster-skeleton" />
+            <div className="detail-info detail-info-skeleton">
+              <div className="skeleton skeleton-line" style={{ width: '42%', height: 34 }} />
+              <div className="skeleton skeleton-line" style={{ width: '62%' }} />
+              <div className="skeleton skeleton-line" style={{ width: '88%' }} />
+              <div className="skeleton skeleton-line" style={{ width: '76%' }} />
+              <div className="skeleton skeleton-line" style={{ width: '54%', height: 44, marginTop: 12 }} />
+              <div className="loading-hint">正在加载影片详情…</div>
+            </div>
+          </div>
+          <div className="skeleton playlist-skeleton" />
+        </div>
+      </div>
+    );
+  }
+
+  if (!detail) {
+    return (
+      <div className="view detail-view">
+        <div className="detail-wrap">
+          {backButton}
+          <EmptyState
+            icon={WifiOff}
+            title="影片详情加载失败"
+            description={error || '未找到该影片的详情数据'}
+            action={
+              <button type="button" className="btn btn-primary" onClick={() => setReloadTick((t) => t + 1)}>
+                <RefreshCw size={16} />
+                重新加载
+              </button>
+            }
+          />
+        </div>
+      </div>
+    );
+  }
+
+  const facts: Array<{ label: string; value: string }> = [];
+  if (detail.director) facts.push({ label: '导演', value: detail.director });
+  if (detail.actor) facts.push({ label: '主演', value: detail.actor });
+  facts.push({ label: '类型', value: detail.classText || detail.typeName || '影视' });
+  if (detail.area) facts.push({ label: '地区', value: detail.area });
+  if (detail.lang) facts.push({ label: '语言', value: detail.lang });
+  if (detail.time) facts.push({ label: '更新', value: detail.time });
+
+  const activeEpIndex = hist && hist.lineIndex === safeLineIndex ? hist.episodeIndex : -1;
+  const episodes = activeLine?.episodes || [];
+  const visibleEpisodes = showAllEps ? episodes : episodes.slice(0, EPISODE_PREVIEW_COUNT);
+  const hasPlayableLine = detail.lines.some((line) => line.playable);
+
+  return (
+    <div className="view detail-view">
+      <div className="detail-backdrop">
+        <PosterImage src={detail.pic} alt="" />
+        <div className="detail-backdrop-fade" />
+      </div>
+
+      <div className="detail-wrap">
+        {backButton}
+
+        <div className="detail-hero">
+          <div className="detail-poster">
+            <PosterImage src={detail.pic} alt={detail.name} />
+            {detail.score ? (
+              <span className="detail-poster-score">
+                <Star size={13} fill="currentColor" strokeWidth={0} />
+                {detail.score}
+              </span>
+            ) : null}
+            {detail.remarks ? <span className="detail-poster-remarks">{detail.remarks}</span> : null}
+          </div>
+
+          <div className="detail-info">
+            <div className="detail-title-row">
+              <h1>{detail.name}</h1>
+            </div>
+
+            <div className="detail-meta">
+              {detail.score ? <span className="detail-score">{detail.score} 分</span> : null}
+              {detail.year ? <span>{detail.year}</span> : null}
+              {detail.area ? <span>{detail.area}</span> : null}
+              {detail.typeName ? <span>{detail.typeName}</span> : null}
+              {detail.remarks ? <span className="detail-remarks-chip">{detail.remarks}</span> : null}
+              <span className="detail-source-chip">
+                <i style={{ background: sourceColor }} />
+                {sourceName}
+              </span>
+            </div>
+
+            <div className="detail-facts">
+              {facts.map((fact) => (
+                <div className="detail-fact" key={fact.label}>
+                  <span>{fact.label}</span>
+                  <p title={fact.value}>{fact.value}</p>
+                </div>
+              ))}
+            </div>
+
+            <div className={`detail-desc-wrap ${descExpanded ? 'is-expanded' : ''}`}>
+              <p className="detail-desc">{detail.content || '暂无剧情简介'}</p>
+              {!descExpanded && (detail.content || '').length > 120 ? <div className="detail-desc-mask" /> : null}
+            </div>
+            {(detail.content || '').length > 120 ? (
+              <button type="button" className="detail-desc-toggle" onClick={() => setDescExpanded((v) => !v)}>
+                {descExpanded ? '收起简介' : '展开全部简介'}
+              </button>
+            ) : null}
+
+            <div className="detail-actions">
+              <button type="button" className="btn btn-primary btn-lg" onClick={handleMainPlay}>
+                <Play size={18} fill="currentColor" strokeWidth={0} />
+                {playLabel}
+              </button>
+              <button
+                type="button"
+                className={`btn btn-glass btn-lg ${favorite ? 'is-fav' : ''}`}
+                onClick={() => toggleFavorite(detail)}
+              >
+                <Heart size={18} fill={favorite ? 'currentColor' : 'none'} />
+                {favorite ? '已收藏' : '收藏'}
+              </button>
+              <span className="detail-source-type">
+                {source?.builtin ? '内置数据源' : '自定义数据源'}
+                {detail.hits > 0 ? ` · ${detail.hits} 次点播` : ''}
+              </span>
+            </div>
+
+            {error ? (
+              <div className="detail-error-banner">
+                <AlertTriangle size={15} />
+                <span>详情刷新失败：{error}</span>
+                <button type="button" onClick={() => setReloadTick((t) => t + 1)}>
+                  重试
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        <section className="playlist-panel">
+          <div className="playlist-head">
+            <div className="playlist-title">
+              <h2>选集播放</h2>
+              <p>
+                {activeLine
+                  ? activeLine.playable
+                    ? `${activeLine.name} · 共 ${activeLine.episodes.length} 集`
+                    : `${activeLine.name} · 暂不支持直接播放`
+                  : '暂无播放线路'}
+              </p>
+            </div>
+            {detail.lines.length > 0 ? (
+              <div className="line-tabs" role="tablist" aria-label="播放线路">
+                {detail.lines.map((line, index) => (
+                  <button
+                    key={`${line.rawName}-${index}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={index === safeLineIndex}
+                    disabled={!line.playable}
+                    className={`line-tab ${index === safeLineIndex ? 'is-active' : ''} ${
+                      !line.playable ? 'is-disabled' : ''
+                    }`}
+                    onClick={() => {
+                      setLineIndex(index);
+                      setShowAllEps(false);
+                    }}
+                    title={
+                      line.playable
+                        ? `线路标识：${line.rawName || line.name}`
+                        : '该线路为网页分享地址，暂不支持直接播放'
+                    }
+                  >
+                    {line.name}
+                    <em className={line.playable ? '' : 'is-web'}>{line.playable ? '直连' : '网页'}</em>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          {detail.lines.length === 0 ? (
+            <div className="playlist-empty">该影片暂未提供播放地址，请稍后再试或切换其他数据源。</div>
+          ) : !activeLine?.playable ? (
+            <div className="playlist-warning">
+              <AlertTriangle size={16} />
+              <span>
+                {hasPlayableLine
+                  ? '当前选中的线路为网页分享地址，请在上方切换到带「直连」标记的线路。'
+                  : '该影片的线路均为网页分享地址，暂不支持直接播放，建议切换其他数据源。'}
+              </span>
+            </div>
+          ) : (
+            <>
+              <div className="episode-grid">
+                {visibleEpisodes.map((episode, index) => {
+                  const current = index === activeEpIndex;
+                  return (
+                    <button
+                      key={`${episode.url}-${index}`}
+                      type="button"
+                      className={`episode-btn ${current ? 'is-current' : ''}`}
+                      onClick={() => handleEpisodeClick(index)}
+                      title={episode.name}
+                    >
+                      <span>{episode.name}</span>
+                      {current ? <i className="ep-playing-dot" /> : null}
+                    </button>
+                  );
+                })}
+              </div>
+              {episodes.length > EPISODE_PREVIEW_COUNT ? (
+                <div className="episode-more-wrap">
+                  <button type="button" className="btn btn-ghost" onClick={() => setShowAllEps((v) => !v)}>
+                    {showAllEps ? '收起剧集' : `展开全部 ${episodes.length} 集`}
+                  </button>
+                </div>
+              ) : null}
+            </>
+          )}
+        </section>
+
+        {related.length > 0 ? (
+          <div className="detail-related">
+            <SectionRow title="相似推荐" subtitle="根据影片类型为你推荐" items={related} onOpen={onOpenDetail} />
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,333 @@
+import { bridge } from '../bridge';
+import type { ClassItem, Episode, PlayLine, SourceConfig, VideoItem } from '../types';
+
+type RawRecord = Record<string, any>;
+
+export interface ApiEnvelope {
+  code?: number | string;
+  msg?: string;
+  page?: number | string;
+  pagecount?: number | string;
+  total?: number | string;
+  list?: RawRecord[];
+  class?: RawRecord[];
+}
+
+const CLASS_CACHE_TTL = 10 * 60 * 1000;
+const classCache = new Map<string, { at: number; classes: ClassItem[] }>();
+
+function apiUrl(api: string, params: Record<string, string | number>): string {
+  const base = api.trim();
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') query.set(key, String(value));
+  }
+  const qs = query.toString();
+  if (!qs) return base;
+  if (base.endsWith('?') || base.endsWith('&')) return `${base}${qs}`;
+  return `${base}${base.includes('?') ? '&' : '?'}${qs}`;
+}
+
+function extractJson(text: string): string {
+  let body = text.replace(/^\uFEFF/, '').trim();
+  if (!body) return body;
+  // 兼容 JSONP: callback({...})
+  const jsonp = /^[\w$.]+\s*\(([\s\S]*)\)\s*;?$/.exec(body);
+  if (jsonp) body = jsonp[1].trim();
+  if (!body.startsWith('{') && !body.startsWith('[')) {
+    const start = body.indexOf('{');
+    const end = body.lastIndexOf('}');
+    if (start >= 0 && end > start) body = body.slice(start, end + 1);
+  }
+  return body;
+}
+
+async function requestEnvelope(url: string, label: string): Promise<ApiEnvelope> {
+  const res = await bridge.apiRequest({ url, timeout: 15000 });
+  if (!res.ok) {
+    if (res.error) {
+      if (/超时|timeout/i.test(res.error)) throw new Error(`${label}请求超时，请稍后重试或切换数据源`);
+      throw new Error(res.error);
+    }
+    throw new Error(`${label}响应异常（HTTP ${res.status}）`);
+  }
+  const body = extractJson(res.body || '');
+  if (!body) throw new Error(`${label}返回内容为空`);
+  let data: ApiEnvelope;
+  try {
+    data = JSON.parse(body) as ApiEnvelope;
+  } catch {
+    throw new Error(`${label}返回的不是有效的 JSON 数据`);
+  }
+  if (data && data.code !== undefined && String(data.code) !== '1') {
+    throw new Error(data.msg ? `${label}：${data.msg}` : `${label}返回错误（code=${data.code}）`);
+  }
+  return data;
+}
+
+function decodeEntities(text: string): string {
+  return text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_m, code) => {
+      const n = Number(code);
+      return Number.isFinite(n) && n > 0 && n < 0x10ffff ? String.fromCodePoint(n) : '';
+    })
+    .replace(/&amp;/gi, '&');
+}
+
+export function stripHtml(html: string | undefined | null): string {
+  const text = String(html || '')
+    .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|h[1-6])>/gi, '\n')
+    .replace(/<[^>]+>/g, '');
+  return decodeEntities(text)
+    .replace(/[ \t\u00a0]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function pickScore(...values: unknown[]): string {
+  for (const value of values) {
+    const n = Number.parseFloat(String(value ?? ''));
+    if (Number.isFinite(n) && n > 0) return n.toFixed(1);
+  }
+  return '';
+}
+
+function pickPic(raw: RawRecord): string {
+  const candidates = [raw.vod_pic, raw.vod_pic_thumb, raw.vod_pic_slide];
+  for (const c of candidates) {
+    const url = String(c || '').trim();
+    if (/^https?:\/\//i.test(url)) return url;
+    if (url.startsWith('//')) return `https:${url}`;
+  }
+  return '';
+}
+
+export function isLikelyMediaUrl(url: string): boolean {
+  if (!/^https?:\/\//i.test(url)) return false;
+  if (/\.(m3u8|mp4|flv|mkv|webm|mov)(\?|#|$)/i.test(url)) return true;
+  if (/\/(hls|m3u8)\//i.test(url) || /m3u8/i.test(url)) return true;
+  return false;
+}
+
+const LINE_LABELS: Array<[RegExp, string]> = [
+  [/ffm3u8/i, '非凡直连'],
+  [/^feifan/i, '非凡云播'],
+  [/wjm3u8/i, '无尽直连'],
+  [/zuidam3u8/i, '最大直连'],
+  [/lzm3u8|lziapi|liangzi/i, '量子直连'],
+  [/kuaikan/i, '快看直连'],
+  [/heimuer/i, '黑木耳直连'],
+  [/m3u8/i, '极速直连'],
+  [/mp4/i, 'MP4 线路'],
+];
+
+export function lineLabel(rawName: string, index: number): string {
+  const name = (rawName || '').trim();
+  if (!name) return `线路 ${index + 1}`;
+  for (const [pattern, label] of LINE_LABELS) {
+    if (pattern.test(name)) return label;
+  }
+  return name;
+}
+
+export function parsePlayLines(playFrom: string, playUrl: string): PlayLine[] {
+  if (!playUrl) return [];
+  const froms = String(playFrom || '').split('$$$');
+  const blocks = String(playUrl || '').split('$$$');
+  const lines: PlayLine[] = [];
+
+  blocks.forEach((block, index) => {
+    if (!block || !block.trim()) return;
+    const episodes: Episode[] = [];
+    block.split('#').forEach((segment, epIndex) => {
+      const seg = segment.trim();
+      if (!seg) return;
+      const dollar = seg.indexOf('$');
+      let name = '';
+      let url = '';
+      if (dollar === -1) {
+        url = seg;
+      } else {
+        name = seg.slice(0, dollar).trim();
+        url = seg.slice(dollar + 1).trim();
+      }
+      if (!/^https?:\/\//i.test(url)) return;
+      if (!name) name = block.split('#').length > 1 ? `第${epIndex + 1}集` : '正片';
+      episodes.push({ name, url });
+    });
+    if (episodes.length === 0) return;
+    const rawName = (froms[index] || '').trim();
+    const playableCount = episodes.filter((ep) => isLikelyMediaUrl(ep.url)).length;
+    lines.push({
+      name: lineLabel(rawName, index),
+      rawName,
+      episodes,
+      playable: playableCount > 0,
+    });
+  });
+
+  return lines;
+}
+
+export function normalizeItem(raw: RawRecord, sourceId: string): VideoItem {
+  const playFrom = String(raw.vod_play_from || '');
+  const playUrl = String(raw.vod_play_url || '');
+  return {
+    id: String(raw.vod_id ?? raw.id ?? ''),
+    sourceId,
+    name: String(raw.vod_name ?? raw.name ?? '未知影片').trim(),
+    pic: pickPic(raw),
+    remarks: String(raw.vod_remarks ?? raw.remarks ?? '').trim(),
+    typeName: String(raw.type_name ?? '').trim(),
+    typeId: String(raw.type_id ?? ''),
+    typeId1: String(raw.type_id_1 ?? ''),
+    year: String(raw.vod_year ?? '').trim(),
+    area: String(raw.vod_area ?? '').trim(),
+    lang: String(raw.vod_lang ?? '').trim(),
+    score: pickScore(raw.vod_score, raw.vod_douban_score),
+    time: String(raw.vod_time ?? '').trim(),
+    hits: Number(raw.vod_hits) || 0,
+    actor: String(raw.vod_actor ?? '').trim(),
+    director: String(raw.vod_director ?? '').trim(),
+    content: stripHtml(raw.vod_content || raw.vod_blurb || ''),
+    blurb: stripHtml(raw.vod_blurb || '').slice(0, 160),
+    classText: String(raw.vod_class ?? '').trim(),
+    playFrom,
+    playUrl,
+    lines: parsePlayLines(playFrom, playUrl),
+  };
+}
+
+export async function fetchClasses(source: SourceConfig, force = false): Promise<ClassItem[]> {
+  const key = source.api;
+  const cached = classCache.get(key);
+  if (!force && cached && Date.now() - cached.at < CLASS_CACHE_TTL) return cached.classes;
+  const url = apiUrl(source.api, { ac: 'list', pg: 1 });
+  const data = await requestEnvelope(url, source.name);
+  const classes: ClassItem[] = [];
+  const seen = new Set<string>();
+  for (const raw of data.class || []) {
+    const id = String(raw.type_id ?? '');
+    const name = String(raw.type_name ?? '').trim();
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    classes.push({ id, name });
+  }
+  if (classes.length > 0) classCache.set(key, { at: Date.now(), classes });
+  return classes;
+}
+
+export interface PageResult {
+  items: VideoItem[];
+  total: number;
+  page: number;
+  pagecount: number;
+}
+
+export async function fetchPage(
+  source: SourceConfig,
+  options: { page?: number; typeId?: string; keyword?: string } = {}
+): Promise<PageResult> {
+  const page = Math.max(1, options.page || 1);
+  const params: Record<string, string | number> = { ac: 'detail', pg: page };
+  if (options.typeId) params.t = options.typeId;
+  if (options.keyword) params.wd = options.keyword;
+  const url = apiUrl(source.api, params);
+  const data = await requestEnvelope(url, source.name);
+  const list = Array.isArray(data.list) ? data.list : [];
+  return {
+    items: list.map((raw) => normalizeItem(raw, source.id)),
+    total: Number(data.total) || list.length,
+    page: Number(data.page) || page,
+    pagecount: Number(data.pagecount) || 1,
+  };
+}
+
+export async function fetchDetail(source: SourceConfig, vodId: string): Promise<VideoItem> {
+  const url = apiUrl(source.api, { ac: 'detail', ids: vodId });
+  const data = await requestEnvelope(url, source.name);
+  const list = Array.isArray(data.list) ? data.list : [];
+  if (list.length === 0) throw new Error('未找到该影片的详情数据');
+  return normalizeItem(list[0], source.id);
+}
+
+/**
+ * 部分采集接口的搜索参数不可用（会返回全站最新列表）。
+ * 这里对返回结果按片名做二次过滤，保证聚合搜索结果的相关性。
+ */
+export async function searchSource(source: SourceConfig, keyword: string): Promise<VideoItem[]> {
+  const kw = keyword.trim().toLowerCase();
+  if (!kw) return [];
+  const result = await fetchPage(source, { keyword: kw, page: 1 });
+  return result.items.filter((item) => item.name.toLowerCase().includes(kw));
+}
+
+export interface CategoryResult {
+  items: VideoItem[];
+  failed: number;
+  totalFailed: boolean;
+}
+
+export async function fetchCategory(
+  source: SourceConfig,
+  typeIds: string[],
+  page = 1
+): Promise<CategoryResult> {
+  if (typeIds.length === 0) return { items: [], failed: 0, totalFailed: false };
+  if (typeIds.length === 1) {
+    const res = await fetchPage(source, { typeId: typeIds[0], page });
+    return { items: res.items, failed: 0, totalFailed: false };
+  }
+  const settled = await Promise.allSettled(typeIds.map((id) => fetchPage(source, { typeId: id, page })));
+  const seen = new Set<string>();
+  const items: VideoItem[] = [];
+  let failed = 0;
+  let firstError = '';
+  for (const result of settled) {
+    if (result.status === 'rejected') {
+      failed += 1;
+      if (!firstError) {
+        firstError = result.reason instanceof Error ? result.reason.message : String(result.reason);
+      }
+      continue;
+    }
+    for (const item of result.value.items) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      items.push(item);
+    }
+  }
+  if (failed === settled.length) {
+    throw new Error(firstError || '分类数据加载失败');
+  }
+  items.sort((a, b) => (b.time || '').localeCompare(a.time || ''));
+  return { items, failed, totalFailed: false };
+}
+
+export async function fetchRelated(source: SourceConfig, typeId: string, excludeId: string): Promise<VideoItem[]> {
+  if (!typeId) return [];
+  try {
+    const res = await fetchPage(source, { typeId, page: 1 });
+    return res.items.filter((item) => item.id !== excludeId).slice(0, 12);
+  } catch {
+    return [];
+  }
+}
+
+export function getDefaultLineIndex(lines: PlayLine[], preferredRawName?: string): number {
+  if (lines.length === 0) return 0;
+  if (preferredRawName) {
+    const byName = lines.findIndex((line) => line.rawName === preferredRawName);
+    if (byName >= 0) return byName;
+  }
+  const playable = lines.findIndex((line) => line.playable);
+  return playable >= 0 ? playable : 0;
+}

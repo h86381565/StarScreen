@@ -1,0 +1,46 @@
+{
+  "name": "starscreen",
+  "productName": "StarScreen",
+  "version": "1.0.0",
+  "description": "星幕 StarScreen — 内置影视采集 API 的桌面端沉浸式影视播放器",
+  "main": "electron/main.cjs",
+  "author": "RadiantMeteor (https://github.com/h86381565)",
+  "license": "MIT",
+  "private": true,
+  "homepage": "https://github.com/h86381565/StarScreen",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/h86381565/StarScreen.git"
+  },
+  "scripts": {
+    "dev": "concurrently -k -s first \"vite\" \"wait-on tcp:127.0.0.1:5173 && cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5173 electron .\"",
+    "dev:web": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "start": "electron .",
+    "preview": "vite preview",
+    "pack": "npm run build && electron-builder --dir",
+    "dist": "npm run build && electron-builder --win",
+    "dist:portable": "npm run build && electron-builder --win portable"
+  },
+  "dependencies": {
+    "hls.js": "^1.7.5",
+    "iconv-lite": "^0.7.3",
+    "lucide-react": "^1.94.0",
+    "playwright-core": "^1.66.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "concurrently": "^10.1.0",
+    "cross-env": "^10.1.0",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
+    "wait-on": "^9.5.1"
+  }
+}
