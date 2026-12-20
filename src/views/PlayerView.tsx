@@ -20,11 +20,12 @@ import {
   Volume1,
   Volume2,
   VolumeX,
+  WandSparkles,
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { getDefaultLineIndex, isLikelyMediaUrl } from '../services/api';
-import type { PlaybackSession, VideoFit } from '../types';
+import type { PictureRepair, PlaybackSession, VideoFit } from '../types';
 import { clamp, formatTime } from '../utils/format';
 
 interface PlayerViewProps {
@@ -61,6 +62,32 @@ interface CropRect {
 }
 
 const FULL_CROP: CropRect = { x: 0, y: 0, w: 1, h: 1 };
+
+/** 画面修复预设：关闭 / 标准 / 超清 / 柔和（去噪） */
+const REPAIR_PRESETS: Array<{
+  key: string;
+  label: string;
+  enabled: boolean;
+  values: Omit<PictureRepair, 'enabled'>;
+}> = [
+  { key: 'off', label: '关闭', enabled: false, values: { sharpen: 35, contrast: 104, saturation: 108, denoise: 15 } },
+  { key: 'standard', label: '标准', enabled: true, values: { sharpen: 35, contrast: 104, saturation: 108, denoise: 15 } },
+  { key: 'ultra', label: '超清', enabled: true, values: { sharpen: 65, contrast: 110, saturation: 116, denoise: 0 } },
+  { key: 'soft', label: '柔和', enabled: true, values: { sharpen: 22, contrast: 102, saturation: 104, denoise: 50 } },
+];
+
+const REPAIR_SLIDERS: Array<{
+  key: 'sharpen' | 'contrast' | 'saturation' | 'denoise';
+  label: string;
+  min: number;
+  max: number;
+  unit: string;
+}> = [
+  { key: 'sharpen', label: '细节锐化', min: 0, max: 100, unit: '%' },
+  { key: 'contrast', label: '对比度', min: 80, max: 140, unit: '%' },
+  { key: 'saturation', label: '色彩饱和度', min: 70, max: 150, unit: '%' },
+  { key: 'denoise', label: '降噪柔化', min: 0, max: 100, unit: '%' },
+];
 
 /**
  * 采样当前视频帧，检测片源自带的黑边（上下 / 左右）。
@@ -184,12 +211,13 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
   const [stageSize, setStageSize] = useState({ w: 0, h: 0 });
   const [videoSize, setVideoSize] = useState({ w: 0, h: 0 });
   const [bars, setBars] = useState<CropRect>(FULL_CROP);
+  const [repair, setRepair] = useState<PictureRepair>(() => ({ ...settings.pictureRepair }));
   const [speed, setSpeed] = useState(1);
   const [levels, setLevels] = useState<QualityOption[]>([]);
   const [manualLevel, setManualLevel] = useState(-1);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [menu, setMenu] = useState<'speed' | 'quality' | 'brightness' | 'fit' | null>(null);
+  const [menu, setMenu] = useState<'speed' | 'quality' | 'brightness' | 'fit' | 'repair' | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [pipActive, setPipActive] = useState(false);
   const [dragRatio, setDragRatio] = useState<number | null>(null);
@@ -206,6 +234,9 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
   const speedRef = useRef(speed);
   const brightnessRef = useRef(brightness);
   const brightnessSaveRef = useRef<number | null>(null);
+  const repairRef = useRef(repair);
+  repairRef.current = repair;
+  const repairSaveRef = useRef<number | null>(null);
   const barProbeTokenRef = useRef(0);
   const barProbedRef = useRef(false);
   const updateSettingsRef = useRef(updateSettings);
@@ -327,7 +358,19 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
     if (!opts?.silent) toastRef.current(`画面亮度 ${Math.round(next * 100)}%`, 'info');
   }, []);
 
-  /* ---------------- 画面适配：舞台尺寸、视频原生尺寸、片源黑边检测 ---------------- */
+  /* ---------------- 画面修复：锐化 / 对比度 / 色彩 / 降噪，松手后延迟写入设置 ---------------- */
+  const applyRepair = useCallback((patch: Partial<PictureRepair>) => {
+    const next: PictureRepair = { ...repairRef.current, ...patch };
+    repairRef.current = next;
+    setRepair(next);
+    if (repairSaveRef.current !== null) window.clearTimeout(repairSaveRef.current);
+    repairSaveRef.current = window.setTimeout(() => {
+      repairSaveRef.current = null;
+      updateSettingsRef.current({ pictureRepair: repairRef.current });
+    }, BRIGHTNESS_SAVE_DELAY_MS);
+  }, []);
+
+  /** 画面适配：舞台尺寸、视频原生尺寸、片源黑边检测 ---------------- */
   const syncVideoSize = useCallback(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -564,6 +607,11 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
         window.clearTimeout(brightnessSaveRef.current);
         brightnessSaveRef.current = null;
         updateSettingsRef.current({ playerBrightness: brightnessRef.current });
+      }
+      if (repairSaveRef.current !== null) {
+        window.clearTimeout(repairSaveRef.current);
+        repairSaveRef.current = null;
+        updateSettingsRef.current({ pictureRepair: repairRef.current });
       }
       if (hlsRef.current) {
         try {
@@ -1070,6 +1118,29 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
   const currentQualityLabel =
     manualLevel === -1 ? '自动' : levels.find((l) => l.index === manualLevel)?.label || '自动';
   const isHiddenControls = !controlsVisible;
+  const currentFitLabel = FIT_OPTIONS.find((o) => o.value === settings.playerFit)?.label || '铺满窗口';
+
+  /* 画面修复：锐化用 SVG feConvolveMatrix（3×3 均值保持的锐化核），其余走 CSS filter */
+  const sharpenKernel = useMemo(() => {
+    if (!repair.enabled || repair.sharpen <= 0) return '0 0 0 0 1 0 0 0 0';
+    const a = (repair.sharpen / 100) * 0.55;
+    const c = 1 + 4 * a;
+    const f = (n: number) => n.toFixed(3);
+    return `0 ${f(-a)} 0 ${f(-a)} ${f(c)} ${f(-a)} 0 ${f(-a)} 0`;
+  }, [repair.enabled, repair.sharpen]);
+
+  const repairFilter = useMemo(() => {
+    const parts: string[] = [];
+    if (brightness !== 1) parts.push(`brightness(${brightness})`);
+    if (repair.enabled) {
+      if (repair.denoise > 0) parts.push(`blur(${((repair.denoise / 100) * 0.75).toFixed(2)}px)`);
+      if (repair.sharpen > 0) parts.push('url(#ss-repair-sharpen)');
+      if (repair.contrast !== 100) parts.push(`contrast(${(repair.contrast / 100).toFixed(2)})`);
+      if (repair.saturation !== 100) parts.push(`saturate(${(repair.saturation / 100).toFixed(2)})`);
+    }
+    return parts.length > 0 ? parts.join(' ') : undefined;
+  }, [brightness, repair.enabled, repair.denoise, repair.sharpen, repair.contrast, repair.saturation]);
+
   const videoStyle: CSSProperties = {};
   if (layout) {
     videoStyle.width = `${layout.width}px`;
@@ -1082,8 +1153,22 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
     videoStyle.maxWidth = 'none';
     videoStyle.maxHeight = 'none';
   }
-  if (brightness !== 1) videoStyle.filter = `brightness(${brightness})`;
-  const currentFitLabel = FIT_OPTIONS.find((o) => o.value === settings.playerFit)?.label || '铺满窗口';
+  if (repairFilter) videoStyle.filter = repairFilter;
+
+  const activeRepairPreset = !repair.enabled
+    ? 'off'
+    : REPAIR_PRESETS.find(
+        (p) =>
+          p.enabled &&
+          p.values.sharpen === repair.sharpen &&
+          p.values.contrast === repair.contrast &&
+          p.values.saturation === repair.saturation &&
+          p.values.denoise === repair.denoise
+      )?.key || 'custom';
+  const activeRepairLabel =
+    activeRepairPreset === 'custom'
+      ? '自定义'
+      : REPAIR_PRESETS.find((p) => p.key === activeRepairPreset)?.label || '关闭';
 
   return (
     <div
@@ -1092,6 +1177,14 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
       onMouseMove={pokeControls}
       onPointerDown={pokeControls}
     >
+      <svg className="repair-filter-defs" width="0" height="0" aria-hidden="true" focusable="false">
+        <defs>
+          <filter id="ss-repair-sharpen" x="0" y="0" width="100%" height="100%" colorInterpolationFilters="sRGB">
+            <feConvolveMatrix order="3" preserveAlpha="true" edgeMode="duplicate" kernelMatrix={sharpenKernel} />
+          </filter>
+        </defs>
+      </svg>
+
       <video
         ref={videoRef}
         className="player-video"
@@ -1454,6 +1547,80 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
               <ListVideo size={19} />
               <span>选集</span>
             </button>
+
+            <div className="pc-menu-wrap">
+              <button
+                type="button"
+                className={`pc-btn pc-btn-text ${menu === 'repair' ? 'is-active' : ''} ${
+                  repair.enabled ? 'pc-btn-adjusted' : ''
+                }`}
+                onClick={() => setMenu(menu === 'repair' ? null : 'repair')}
+                title={`画面修复${repair.enabled ? '：已开启' : ''}`}
+              >
+                <WandSparkles size={18} />
+                <span>修复</span>
+              </button>
+              {menu === 'repair' ? (
+                <div className="pc-popover pc-popover-repair">
+                  <div className="pc-popover-title pc-brightness-title">
+                    <span>画面修复</span>
+                    <em>{activeRepairLabel}</em>
+                  </div>
+                  <div className="pc-repair-presets">
+                    {REPAIR_PRESETS.map((preset) => (
+                      <button
+                        key={preset.key}
+                        type="button"
+                        className={`pc-brightness-chip ${activeRepairPreset === preset.key ? 'is-active' : ''}`}
+                        onClick={() =>
+                          applyRepair(preset.enabled ? { ...preset.values, enabled: true } : { enabled: false })
+                        }
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="pc-repair-sliders">
+                    {REPAIR_SLIDERS.map((item) => {
+                      const value = repair[item.key];
+                      const fill = ((value - item.min) / (item.max - item.min)) * 100;
+                      return (
+                        <label className="pc-repair-row" key={item.key}>
+                          <span className="pc-repair-name">{item.label}</span>
+                          <input
+                            className="pc-repair-slider"
+                            type="range"
+                            min={item.min}
+                            max={item.max}
+                            step={1}
+                            value={value}
+                            style={{ '--fill': `${fill}%` } as CSSProperties}
+                            onChange={(event) =>
+                              applyRepair({ [item.key]: Number(event.target.value), enabled: true })
+                            }
+                            aria-label={item.label}
+                          />
+                          <em className="pc-repair-val">
+                            {value}
+                            {item.unit}
+                          </em>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <button
+                    type="button"
+                    className="pc-option pc-brightness-reset"
+                    onClick={() => applyRepair({ enabled: false })}
+                    disabled={!repair.enabled}
+                  >
+                    <span>关闭画面修复</span>
+                    <RotateCcw size={14} />
+                  </button>
+                  <div className="pc-fit-hint">实时作用于当前画面，设置自动保存；调节滑杆会自动开启修复</div>
+                </div>
+              ) : null}
+            </div>
 
             <div className="pc-menu-wrap">
               <button

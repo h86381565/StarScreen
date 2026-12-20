@@ -15,6 +15,7 @@ import type {
   CustomSource,
   FavoriteItem,
   HistoryItem,
+  PictureRepair,
   Settings,
   SourceConfig,
   VideoItem,
@@ -28,6 +29,7 @@ export const DEFAULT_SETTINGS: Settings = {
   playerBrightness: 1,
   playerFit: 'cover',
   playerAutoCrop: true,
+  pictureRepair: { enabled: false, sharpen: 35, contrast: 104, saturation: 108, denoise: 15 },
   activeSourceId: 'ffzy',
   enabledSources: {},
   customSources: [],
@@ -101,6 +103,20 @@ function ensureValidActive(settings: Settings): Settings {
   return { ...settings, activeSourceId: nextId };
 }
 
+function sanitizePictureRepair(input: unknown): PictureRepair {
+  const def = DEFAULT_SETTINGS.pictureRepair;
+  const raw = input && typeof input === 'object' ? (input as Partial<PictureRepair>) : {};
+  const num = (value: unknown, min: number, max: number, fallback: number) =>
+    typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.round(value))) : fallback;
+  return {
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : def.enabled,
+    sharpen: num(raw.sharpen, 0, 100, def.sharpen),
+    contrast: num(raw.contrast, 80, 140, def.contrast),
+    saturation: num(raw.saturation, 70, 150, def.saturation),
+    denoise: num(raw.denoise, 0, 100, def.denoise),
+  };
+}
+
 function sanitizeSettings(input: unknown): Settings {
   const raw = input && typeof input === 'object' ? (input as Partial<Settings>) : {};
   const customSources: CustomSource[] = Array.isArray(raw.customSources)
@@ -140,6 +156,7 @@ function sanitizeSettings(input: unknown): Settings {
         : DEFAULT_SETTINGS.playerFit,
     playerAutoCrop:
       typeof raw.playerAutoCrop === 'boolean' ? raw.playerAutoCrop : DEFAULT_SETTINGS.playerAutoCrop,
+    pictureRepair: sanitizePictureRepair(raw.pictureRepair),
     activeSourceId: typeof raw.activeSourceId === 'string' ? raw.activeSourceId : DEFAULT_SETTINGS.activeSourceId,
     enabledSources:
       raw.enabledSources && typeof raw.enabledSources === 'object' ? { ...raw.enabledSources } : {},

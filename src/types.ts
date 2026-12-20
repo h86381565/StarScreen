@@ -97,6 +97,19 @@ export interface VideoItem {
 /** 播放器画面适配：铺满窗口 / 完整显示 / 按固定比例裁切后铺满 */
 export type VideoFit = 'cover' | 'contain' | 'crop169' | 'crop43' | 'crop219';
 
+/** 画面修复（画质增强）：锐化 + 对比度 + 色彩 + 降噪柔化 */
+export interface PictureRepair {
+  enabled: boolean;
+  /** 细节锐化强度 0–100 */
+  sharpen: number;
+  /** 对比度百分比 80–140 */
+  contrast: number;
+  /** 饱和度百分比 70–150 */
+  saturation: number;
+  /** 降噪柔化强度 0–100（映射为 0–0.75px 轻微高斯模糊） */
+  denoise: number;
+}
+
 export interface Settings {
   autoNext: boolean;
   rememberProgress: boolean;
@@ -106,6 +119,7 @@ export interface Settings {
   playerFit: VideoFit;
   /** 自动检测并裁掉片源自带的上下 / 左右黑边 */
   playerAutoCrop: boolean;
+  pictureRepair: PictureRepair;
   activeSourceId: string;
   enabledSources: Record<string, boolean>;
   customSources: CustomSource[];

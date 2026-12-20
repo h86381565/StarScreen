@@ -454,6 +454,24 @@ export function SettingsView() {
               />
             </div>
 
+            <div className="setting-row">
+              <div>
+                <strong>
+                  画面修复（画质增强）
+                  <span className="setting-status">{settings.pictureRepair?.enabled ? '已开启' : '已关闭'}</span>
+                </strong>
+                <p>锐化细节、提升对比度与色彩并轻度降噪，缓解低码率片源发糊、发灰；播放器「修复」面板可切换标准 / 超清 / 柔和或微调各项强度</p>
+              </div>
+              <Toggle
+                checked={Boolean(settings.pictureRepair?.enabled)}
+                onChange={(next) =>
+                  updateSettings({
+                    pictureRepair: { ...settings.pictureRepair, enabled: next },
+                  })
+                }
+              />
+            </div>
+
             <div className="shortcut-block">
               <div className="shortcut-title">
                 <Keyboard size={16} />
