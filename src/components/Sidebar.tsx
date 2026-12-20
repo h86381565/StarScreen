@@ -9,6 +9,7 @@ import {
   Settings,
   Sparkles,
   Tv,
+  Tv2,
   Zap,
   RefreshCw,
 } from 'lucide-react';
@@ -76,6 +77,18 @@ export function Sidebar({ route, onNavigate }: SidebarProps) {
               <span>{label}</span>
             </button>
           ))}
+          <button
+            type="button"
+            className={`nav-item nav-live-item ${isActive('live') ? 'is-active' : ''}`}
+            onClick={() => onNavigate({ name: 'live' })}
+          >
+            <Tv2 size={18} />
+            <span>电视直播</span>
+            <em className="nav-live-badge">
+              <i />
+              LIVE
+            </em>
+          </button>
         </div>
 
         <div className="nav-divider" />

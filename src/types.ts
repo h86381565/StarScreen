@@ -112,6 +112,30 @@ export interface PictureRepair {
   denoise: number;
 }
 
+/** IPTV 直播频道（4K 超高清 / 普通直播） */
+export interface LiveChannel {
+  id: string;
+  name: string;
+  group: string;
+  /** 频道台标（可选） */
+  logo?: string;
+  /** 播放地址列表，第一个失败时自动尝试下一个备用地址 */
+  urls: string[];
+  /** 部分源站要求携带的 Referer */
+  referer?: string;
+  quality: '4K' | 'HD';
+  /** 来源：内置精选 / 用户添加的 M3U 订阅 */
+  origin: 'builtin' | 'subscription';
+  subscriptionId?: string;
+}
+
+/** 用户添加的 M3U / M3U8 直播订阅 */
+export interface LiveSubscription {
+  id: string;
+  name: string;
+  url: string;
+}
+
 export interface Settings {
   autoNext: boolean;
   rememberProgress: boolean;
@@ -128,6 +152,8 @@ export interface Settings {
   searchHistory: string[];
   /** 过滤电影解说 / 影视解说 / 速看等二次剪辑版本，只保留原片 */
   filterExplainers: boolean;
+  /** 用户添加的 IPTV 直播订阅列表 */
+  liveSubscriptions: LiveSubscription[];
 }
 
 export interface FavoriteItem {
@@ -175,6 +201,7 @@ export type Route =
   | { name: 'category'; section: SectionKey }
   | { name: 'search'; query: string }
   | { name: 'detail'; sourceId: string; vodId: string; preview?: VideoItem }
+  | { name: 'live' }
   | { name: 'favorites' }
   | { name: 'history' }
   | { name: 'settings' };

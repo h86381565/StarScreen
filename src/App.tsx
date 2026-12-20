@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { fetchDetail, findFallbackPlayback, getDefaultLineIndex } from './services/api';
-import type { HistoryItem, PlaybackSession, Route, VideoItem } from './types';
+import type { HistoryItem, LiveChannel, PlaybackSession, Route, VideoItem } from './types';
 import { LogoMark } from './components/Logo';
 import { Sidebar } from './components/Sidebar';
 import { TitleBar } from './components/TitleBar';
@@ -10,6 +10,8 @@ import { CategoryView } from './views/CategoryView';
 import { DetailView } from './views/DetailView';
 import { FavoritesView } from './views/FavoritesView';
 import { HistoryView } from './views/HistoryView';
+import { LivePlayer } from './views/LivePlayer';
+import { LiveView } from './views/LiveView';
 import { HomeView } from './views/HomeView';
 import { PlayerView } from './views/PlayerView';
 import { SearchView } from './views/SearchView';
@@ -38,6 +40,7 @@ function AppShell() {
   const { ready, sources, history, settings, toast } = useApp();
   const [nav, setNav] = useState<NavState>(() => ({ past: [], present: { name: 'home' }, future: [] }));
   const [playback, setPlayback] = useState<PlaybackSession | null>(null);
+  const [livePlayback, setLivePlayback] = useState<{ channels: LiveChannel[]; channelId: string } | null>(null);
   const [openingKey, setOpeningKey] = useState<string | null>(null);
   const contentRef = useRef<HTMLElement>(null);
   const route = nav.present;
@@ -231,6 +234,15 @@ function AppShell() {
             onSearch={handleSearch}
           />
         );
+      case 'live':
+        return (
+          <LiveView
+            onPlayLive={(channel, channels) => {
+              setPlayback(null);
+              setLivePlayback({ channels, channelId: channel.id });
+            }}
+          />
+        );
       case 'favorites':
         return <FavoritesView onOpenDetail={openDetail} onGoHome={() => navigate({ name: 'home' })} />;
       case 'history':
@@ -266,6 +278,20 @@ function AppShell() {
         </main>
       </div>
       <ToastHost />
+      {livePlayback ? (() => {
+        const liveChannel = livePlayback.channels.find((item) => item.id === livePlayback.channelId);
+        return liveChannel ? (
+          <LivePlayer
+            key={liveChannel.id}
+            channel={liveChannel}
+            channels={livePlayback.channels}
+            onSwitchChannel={(next) =>
+              setLivePlayback((prev) => (prev ? { ...prev, channelId: next.id } : prev))
+            }
+            onClose={() => setLivePlayback(null)}
+          />
+        ) : null;
+      })() : null}
       {playback ? (
         <PlayerView
           key={`${playback.item.sourceId}-${playback.item.id}`}

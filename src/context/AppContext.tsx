@@ -15,6 +15,7 @@ import type {
   CustomSource,
   FavoriteItem,
   HistoryItem,
+  LiveSubscription,
   PictureRepair,
   Settings,
   SourceConfig,
@@ -35,6 +36,7 @@ export const DEFAULT_SETTINGS: Settings = {
   customSources: [],
   searchHistory: [],
   filterExplainers: true,
+  liveSubscriptions: [],
 };
 
 interface ToastItem {
@@ -131,6 +133,22 @@ function sanitizeSettings(input: unknown): Settings {
         )
         .map((item) => ({ id: item.id, name: item.name.trim() || '自定义源', api: item.api.trim() }))
     : [];
+  const liveSubscriptions: LiveSubscription[] = Array.isArray(raw.liveSubscriptions)
+    ? raw.liveSubscriptions
+        .filter(
+          (item): item is LiveSubscription =>
+            Boolean(item) &&
+            typeof (item as LiveSubscription).id === 'string' &&
+            typeof (item as LiveSubscription).name === 'string' &&
+            typeof (item as LiveSubscription).url === 'string' &&
+            /^https?:\/\//i.test((item as LiveSubscription).url)
+        )
+        .map((item) => ({
+          id: item.id,
+          name: item.name.trim() || '直播订阅',
+          url: item.url.trim(),
+        }))
+    : [];
   const merged: Settings = {
     ...DEFAULT_SETTINGS,
     ...raw,
@@ -166,6 +184,7 @@ function sanitizeSettings(input: unknown): Settings {
     searchHistory: Array.isArray(raw.searchHistory)
       ? raw.searchHistory.filter((x): x is string => typeof x === 'string').slice(0, 12)
       : [],
+    liveSubscriptions,
   };
   return ensureValidActive(merged);
 }

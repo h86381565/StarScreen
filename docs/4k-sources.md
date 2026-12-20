@@ -45,7 +45,7 @@ https://tylive.kan0512.com/norecord/csztv4k_4k.m3u8
 https://gist.githubusercontent.com/yifanwang-yet/c2c9263066c0c5d20f50ce9b31d40e7e/raw/libretv-4k.m3u
 ```
 
-限制：直播流、无点播片库，星幕当前只做点播，未接入直播模块。
+限制：直播流、无点播片库。**v1.4.0 起星幕已内置「电视直播」模块**，上述可用频道（东方卫视 / 湖南卫视 / 河北卫视 / 苏州 / 江苏卫视 / 南国都市 4K）已直接内置，并支持在「电视直播 → 添加直播源」导入任意标准 M3U / M3U8 订阅（如 `https://live.zbds.top/tv/iptv4.m3u`）。
 
 ### 2. 电影港 4K 高清区（磁力 / 网盘离线）
 
