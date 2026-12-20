@@ -25,6 +25,7 @@ export const DEFAULT_SETTINGS: Settings = {
   rememberProgress: true,
   proxyEnabled: true,
   defaultVolume: 0.85,
+  playerBrightness: 1,
   activeSourceId: 'ffzy',
   enabledSources: {},
   customSources: [],
@@ -123,6 +124,10 @@ function sanitizeSettings(input: unknown): Settings {
       typeof raw.defaultVolume === 'number' && raw.defaultVolume >= 0 && raw.defaultVolume <= 1
         ? raw.defaultVolume
         : DEFAULT_SETTINGS.defaultVolume,
+    playerBrightness:
+      typeof raw.playerBrightness === 'number' && raw.playerBrightness >= 0.5 && raw.playerBrightness <= 2
+        ? Math.round(raw.playerBrightness * 100) / 100
+        : DEFAULT_SETTINGS.playerBrightness,
     activeSourceId: typeof raw.activeSourceId === 'string' ? raw.activeSourceId : DEFAULT_SETTINGS.activeSourceId,
     enabledSources:
       raw.enabledSources && typeof raw.enabledSources === 'object' ? { ...raw.enabledSources } : {},

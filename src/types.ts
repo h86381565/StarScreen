@@ -99,6 +99,7 @@ export interface Settings {
   rememberProgress: boolean;
   proxyEnabled: boolean;
   defaultVolume: number;
+  playerBrightness: number;
   activeSourceId: string;
   enabledSources: Record<string, boolean>;
   customSources: CustomSource[];

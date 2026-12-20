@@ -15,6 +15,7 @@ import {
   RotateCcw,
   ShieldCheck,
   SkipForward,
+  Sun,
   Volume1,
   Volume2,
   VolumeX,
@@ -36,6 +37,11 @@ interface QualityOption {
 }
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+/** 画面亮度可调范围（CSS brightness 倍数）与快捷档位 */
+const BRIGHTNESS_MIN = 0.5;
+const BRIGHTNESS_MAX = 2;
+const BRIGHTNESS_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+const BRIGHTNESS_SAVE_DELAY_MS = 260;
 /** 播放中短暂卡顿（< 600ms）不弹出“正在缓冲”，避免提示反复闪现 */
 const SPINNER_DELAY_MS = 600;
 
@@ -59,7 +65,7 @@ function buildQualityOptions(rawLevels: Array<{ height?: number; bitrate?: numbe
 }
 
 export function PlayerView({ session, onClose }: PlayerViewProps) {
-  const { settings, recordHistory, flushHistory, toast, proxyUrl, info, sources } = useApp();
+  const { settings, updateSettings, recordHistory, flushHistory, toast, proxyUrl, info, sources } = useApp();
   const item = session.item;
   const initialLineIndex = item.lines[session.lineIndex] ? session.lineIndex : getDefaultLineIndex(item.lines);
   const initialEpisodeIndex = Math.min(
@@ -86,12 +92,13 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
   const [bufferedEnd, setBufferedEnd] = useState(0);
   const [volume, setVolume] = useState(clamp(settings.defaultVolume, 0, 1));
   const [muted, setMuted] = useState(false);
+  const [brightness, setBrightness] = useState(clamp(settings.playerBrightness ?? 1, BRIGHTNESS_MIN, BRIGHTNESS_MAX));
   const [speed, setSpeed] = useState(1);
   const [levels, setLevels] = useState<QualityOption[]>([]);
   const [manualLevel, setManualLevel] = useState(-1);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [menu, setMenu] = useState<'speed' | 'quality' | null>(null);
+  const [menu, setMenu] = useState<'speed' | 'quality' | 'brightness' | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [pipActive, setPipActive] = useState(false);
   const [dragRatio, setDragRatio] = useState<number | null>(null);
@@ -106,9 +113,14 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
   progressRef.current.episodeIndex = episodeIndex;
 
   const speedRef = useRef(speed);
+  const brightnessRef = useRef(brightness);
+  const brightnessSaveRef = useRef<number | null>(null);
+  const updateSettingsRef = useRef(updateSettings);
+  updateSettingsRef.current = updateSettings;
   const volumeRef = useRef(volume);
   const mutedRef = useRef(muted);
   speedRef.current = speed;
+  brightnessRef.current = brightness;
   volumeRef.current = volume;
   mutedRef.current = muted;
   const menuRef = useRef(menu);
@@ -207,6 +219,19 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
       const video = videoRef.current;
       if (video && !video.paused) setControlsVisible(false);
     }, 3000);
+  }, []);
+
+  /* ---------------- 画面亮度：即时生效，松手后延迟写入设置 ---------------- */
+  const applyBrightness = useCallback((value: number, opts?: { silent?: boolean }) => {
+    const next = Math.round(clamp(value, BRIGHTNESS_MIN, BRIGHTNESS_MAX) * 100) / 100;
+    brightnessRef.current = next;
+    setBrightness(next);
+    if (brightnessSaveRef.current !== null) window.clearTimeout(brightnessSaveRef.current);
+    brightnessSaveRef.current = window.setTimeout(() => {
+      brightnessSaveRef.current = null;
+      updateSettingsRef.current({ playerBrightness: brightnessRef.current });
+    }, BRIGHTNESS_SAVE_DELAY_MS);
+    if (!opts?.silent) toastRef.current(`画面亮度 ${Math.round(next * 100)}%`, 'info');
   }, []);
 
   /* ---------------- 播放核心：根据线路 / 剧集 / 重试创建 HLS 或直连视频 ---------------- */
@@ -356,6 +381,11 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
       if (spinnerTimerRef.current !== null) {
         window.clearTimeout(spinnerTimerRef.current);
         spinnerTimerRef.current = null;
+      }
+      if (brightnessSaveRef.current !== null) {
+        window.clearTimeout(brightnessSaveRef.current);
+        brightnessSaveRef.current = null;
+        updateSettingsRef.current({ playerBrightness: brightnessRef.current });
       }
       if (hlsRef.current) {
         try {
@@ -810,6 +840,18 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
     } else if (lower === 'p') {
       event.preventDefault();
       void togglePiP();
+    } else if (key === '[') {
+      event.preventDefault();
+      applyBrightness(brightnessRef.current - 0.1);
+      pokeControls();
+    } else if (key === ']') {
+      event.preventDefault();
+      applyBrightness(brightnessRef.current + 0.1);
+      pokeControls();
+    } else if (key === '\\') {
+      event.preventDefault();
+      applyBrightness(1);
+      pokeControls();
     } else if (key === 'Escape') {
       event.preventDefault();
       if (menu) setMenu(null);
@@ -857,6 +899,7 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
       <video
         ref={videoRef}
         className="player-video"
+        style={brightness === 1 ? undefined : { filter: `brightness(${brightness})` }}
         playsInline
         onClick={togglePlay}
         onDoubleClick={toggleFullscreen}
@@ -1117,6 +1160,82 @@ export function PlayerView({ session, onClose }: PlayerViewProps) {
                 onChange={(event) => changeVolume(Number(event.target.value))}
                 aria-label="音量"
               />
+            </div>
+
+            <div className="pc-menu-wrap">
+              <button
+                type="button"
+                className={`pc-btn ${menu === 'brightness' ? 'is-active' : ''} ${
+                  brightness !== 1 ? 'pc-btn-adjusted' : ''
+                }`}
+                onClick={() => setMenu(menu === 'brightness' ? null : 'brightness')}
+                title="画面亮度 ([ / ] 调整，\\ 恢复)"
+                aria-label="画面亮度"
+              >
+                <Sun size={19} />
+              </button>
+              {menu === 'brightness' ? (
+                <div className="pc-popover pc-popover-left pc-popover-brightness">
+                  <div className="pc-popover-title pc-brightness-title">
+                    <span>画面亮度</span>
+                    <em>{Math.round(brightness * 100)}%</em>
+                  </div>
+                  <div className="pc-brightness-row">
+                    <button
+                      type="button"
+                      className="pc-brightness-step"
+                      onClick={() => applyBrightness(brightness - 0.1, { silent: true })}
+                      title="降低亮度 ([)"
+                    >
+                      −
+                    </button>
+                    <input
+                      className="pc-brightness-slider"
+                      type="range"
+                      min={BRIGHTNESS_MIN * 100}
+                      max={BRIGHTNESS_MAX * 100}
+                      step={5}
+                      value={Math.round(brightness * 100)}
+                      style={
+                        {
+                          '--fill': `${((brightness * 100 - BRIGHTNESS_MIN * 100) / ((BRIGHTNESS_MAX - BRIGHTNESS_MIN) * 100)) * 100}%`,
+                        } as CSSProperties
+                      }
+                      onChange={(event) => applyBrightness(Number(event.target.value) / 100, { silent: true })}
+                      aria-label="画面亮度滑杆"
+                    />
+                    <button
+                      type="button"
+                      className="pc-brightness-step"
+                      onClick={() => applyBrightness(brightness + 0.1, { silent: true })}
+                      title="提高亮度 (])"
+                    >
+                      +
+                    </button>
+                  </div>
+                  <div className="pc-brightness-presets">
+                    {BRIGHTNESS_PRESETS.map((value) => (
+                      <button
+                        key={value}
+                        type="button"
+                        className={`pc-brightness-chip ${Math.abs(brightness - value) < 0.005 ? 'is-active' : ''}`}
+                        onClick={() => applyBrightness(value, { silent: true })}
+                      >
+                        {Math.round(value * 100)}%
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    className="pc-option pc-brightness-reset"
+                    onClick={() => applyBrightness(1, { silent: true })}
+                    disabled={brightness === 1}
+                  >
+                    <span>恢复默认 100%</span>
+                    <RotateCcw size={14} />
+                  </button>
+                </div>
+              ) : null}
             </div>
 
             <span className="pc-time">

@@ -20,6 +20,7 @@ import {
   Server,
   ShieldCheck,
   SlidersHorizontal,
+  Sun,
   Trash2,
   Volume2,
   XCircle,
@@ -34,6 +35,8 @@ const SHORTCUTS: Array<[string, string]> = [
   ['空格 / K', '播放 / 暂停'],
   ['← / →', '快退 / 快进 10 秒'],
   ['↑ / ↓', '音量加 / 减'],
+  ['[ / ]', '画面亮度减 / 加'],
+  ['\\', '画面亮度恢复 100%'],
   ['F', '全屏切换'],
   ['M', '静音切换'],
   ['N', '下一集'],
@@ -385,6 +388,34 @@ export function SettingsView() {
                   aria-label="默认音量"
                 />
                 <span className="setting-inline-val">{Math.round(settings.defaultVolume * 100)}%</span>
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div>
+                <strong>画面亮度</strong>
+                <p>播放器中可随时用太阳按钮或 [ / ] 快捷键调节，恢复默认按 \ 或点「恢复默认」</p>
+              </div>
+              <div className="setting-inline">
+                <Sun size={17} />
+                <input
+                  className="settings-range"
+                  type="range"
+                  min={50}
+                  max={200}
+                  step={5}
+                  value={Math.round((settings.playerBrightness ?? 1) * 100)}
+                  style={
+                    {
+                      '--fill': `${(((settings.playerBrightness ?? 1) * 100 - 50) / 150) * 100}%`,
+                    } as CSSProperties
+                  }
+                  onChange={(event) =>
+                    updateSettings({ playerBrightness: Number(event.target.value) / 100 })
+                  }
+                  aria-label="画面亮度"
+                />
+                <span className="setting-inline-val">{Math.round((settings.playerBrightness ?? 1) * 100)}%</span>
               </div>
             </div>
 
